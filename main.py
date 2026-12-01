@@ -1,10 +1,29 @@
-from fastapi import FastAPI
+import os
+import io
+import json
+import pandas as pd
+
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from supabase import create_client, Client
 
 app = FastAPI(
     title="Demekaa AI Data Analyst",
-    description="An AI-powered data analysis assistant",
+    description="AI-powered data analysis assistant",
     version="1.0.0"
 )
+
+def get_supabase() -> Client:
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_KEY")
+
+    if not url or not key:
+        raise HTTPException(
+            status_code=500,
+            detail="Supabase credentials are missing"
+        )
+
+    return create_client(url, key)
+
 
 @app.get("/")
 def home():
@@ -13,6 +32,63 @@ def home():
         "status": "success"
     }
 
+
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
+
+@app.get("/db-check")
+def database_check():
+    try:
+        supabase = get_supabase()
+        result = supabase.table("datasets").select("id").limit(1).execute()
+
+        return {
+            "status": "connected",
+            "message": "Supabase database connection successful"
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/upload")
+async def upload_dataset(file: UploadFile = File(...)):
+    filename = file.filename or "uploaded_file"
+    extension = filename.lower().split(".")[-1]
+
+    if extension not in ["csv", "xlsx"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a CSV or XLSX file"
+        )
+
+    try:
+        contents = await file.read()
+
+        if extension == "csv":
+            df = pd.read_csv(io.BytesIO(contents))
+        else:
+            df = pd.read_excel(io.BytesIO(contents))
+
+        records = json.loads(
+            df.to_json(orient="records", date_format="iso")
+        )
+
+        supabase = get_supabase()
+
+        result = supabase.table("datasets").insert({
+            "name": filename,
+            "file_type": extension,
+            "columns": list(df.columns),
+            "row_count": len(df),
+            "data": records
+        }).execute()
+
+        return {
+            "message": "Dataset uploaded successfully",
+            "dataset": result.data[0]
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
