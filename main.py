@@ -69,7 +69,7 @@ async def upload_dataset(file: UploadFile = File(...)):
         if extension == "csv":
             df = pd.read_csv(io.BytesIO(contents))
         else:
-            df = pd.read_excel(io.BytesIO(contents), header=2)
+            df = pd.read_excel(io.BytesIO(contents), header=3)
 
         records = json.loads(
             df.to_json(orient="records", date_format="iso")
