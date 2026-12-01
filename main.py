@@ -92,3 +92,53 @@ async def upload_dataset(file: UploadFile = File(...)):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/analyze/{dataset_id}")
+def analyze_dataset(dataset_id: str):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found"
+            )
+
+        dataset = response.data[0]
+        df = pd.DataFrame(dataset["data"])
+
+        numeric_df = df.select_dtypes(include="number")
+
+        analysis = {
+            "dataset_name": dataset["name"],
+            "row_count": len(df),
+            "columns": list(df.columns),
+            "missing_values": df.isnull().sum().to_dict(),
+            "numeric_summary": json.loads(
+                numeric_df.describe().round(2).to_json()
+            )
+        }
+
+        supabase.table("analysis_reports").insert({
+            "dataset_id": dataset_id,
+            "question": "Basic dataset analysis",
+            "result": analysis
+        }).execute()
+
+        return {
+            "message": "Analysis completed successfully",
+            "analysis": analysis
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
