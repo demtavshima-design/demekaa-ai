@@ -123,9 +123,11 @@ numeric_df = numeric_df.dropna(axis=1, how="all")
             "row_count": len(df),
             "columns": list(df.columns),
             "missing_values": df.isnull().sum().to_dict(),
-            "numeric_summary": json.loads(
-                numeric_df.describe().round(2).to_json()
-            )
+            "numeric_summary": (
+    json.loads(numeric_df.describe().round(2).to_json())
+    if len(numeric_df.columns) > 0
+    else {}
+)
         }
 
         supabase.table("analysis_reports").insert({
