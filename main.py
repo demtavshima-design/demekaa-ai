@@ -116,7 +116,7 @@ def analyze_dataset(dataset_id: str):
         df = pd.DataFrame(dataset["data"])
 
         numeric_df = df.apply(pd.to_numeric, errors="coerce")
-numeric_df = numeric_df.dropna(axis=1, how="all")
+        numeric_df = numeric_df.dropna(axis=1, how="all")
 
         analysis = {
             "dataset_name": dataset["name"],
@@ -124,10 +124,10 @@ numeric_df = numeric_df.dropna(axis=1, how="all")
             "columns": list(df.columns),
             "missing_values": df.isnull().sum().to_dict(),
             "numeric_summary": (
-    json.loads(numeric_df.describe().round(2).to_json())
-    if len(numeric_df.columns) > 0
-    else {}
-)
+                json.loads(numeric_df.describe().round(2).to_json())
+                if len(numeric_df.columns) > 0
+                else {}
+            )
         }
 
         supabase.table("analysis_reports").insert({
