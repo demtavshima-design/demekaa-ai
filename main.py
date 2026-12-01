@@ -115,7 +115,8 @@ def analyze_dataset(dataset_id: str):
         dataset = response.data[0]
         df = pd.DataFrame(dataset["data"])
 
-        numeric_df = df.select_dtypes(include="number")
+        numeric_df = df.apply(pd.to_numeric, errors="coerce")
+numeric_df = numeric_df.dropna(axis=1, how="all")
 
         analysis = {
             "dataset_name": dataset["name"],
