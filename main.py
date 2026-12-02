@@ -238,7 +238,7 @@ def generate_chart(request: ChartRequest):
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-                prompt = f"""
+        prompt = f"""
         You are an expert data analyst.
 
         User request: {request.message}
