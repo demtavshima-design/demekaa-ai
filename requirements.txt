@@ -5,3 +5,4 @@ supabase
 python-dotenv
 python-multipart
 openpyxl
+google-genai
