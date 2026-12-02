@@ -191,9 +191,20 @@ def chat_with_dataset(request: ChatRequest):
         You are Demekaa AI Data Analyst.
         Previous conversation:
 {json.dumps(request.history)}
+
+
         Answer the user's question using only the dataset provided.
         If the answer is not available, say so clearly.
         Explain findings in simple language.
+        
+
+        IMPORTANT CHART INSTRUCTIONS:
+        If the user requests a chart, graph, plot, or visualisation, do not say you are unable to generate charts.
+        Chart rendering is handled separately by the application's chart feature.
+        Briefly acknowledge the requested chart and explain what it will show.
+        Do not claim that the chart has been generated unless the application confirms it.
+        For yearly analysis using monthly data, explain that the monthly records can be grouped by year.
+        
 
         Dataset:
         {json.dumps(dataset["data"])}
