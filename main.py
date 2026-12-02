@@ -267,13 +267,49 @@ Return ONLY valid JSON in this format:
 
         chart_config = json.loads(result.text.strip().replace("```json", "").replace("```", ""))
 
-        x_column = chart_config["x_column"]
+                x_column = chart_config["x_column"]
         y_column = chart_config["y_column"]
 
         if x_column not in df.columns or y_column not in df.columns:
             raise HTTPException(status_code=400, detail="Chart columns not found")
 
+        if chart_config["chart_type"] == "pie":
+            if "month" in x_column.lower() or "date" in x_column.lower():
+                dates = pd.to_datetime(df[x_column], errors="coerce")
+
+                chart_df = pd.DataFrame({
+                    "Year": dates.dt.year,
+                    "Value": pd.to_numeric(df[y_column], errors="coerce")
+                }).dropna()
+
+                chart_df = chart_df.groupby("Year")["Value"].sum().reset_index()
+
+                labels = chart_df["Year"].astype(int).astype(str).tolist()
+                values = chart_df["Value"].tolist()
+
+            else:
+                chart_df = pd.DataFrame({
+                    "Category": df[x_column],
+                    "Value": pd.to_numeric(df[y_column], errors="coerce")
+                }).dropna()
+
+                chart_df = chart_df.groupby("Category")["Value"].sum().reset_index()
+
+                labels = chart_df["Category"].astype(str).tolist()
+                values = chart_df["Value"].tolist()
+
+        else:
+            labels = df[x_column].fillna("").astype(str).tolist()
+            values = pd.to_numeric(df[y_column], errors="coerce").astype(object).where(
+                pd.notna(pd.to_numeric(df[y_column], errors="coerce")), None
+            ).tolist()
+
         return {
+            "chart_type": chart_config["chart_type"],
+            "title": chart_config["title"],
+            "labels": labels,
+            "values": values
+        }
             "chart_type": chart_config["chart_type"],
             "title": chart_config["title"],
             "labels": df[x_column].fillna("").astype(str).tolist(),
