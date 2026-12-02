@@ -270,8 +270,10 @@ def chat_page():
             <h2>Demekaa AI Data Analyst</h2>
             <p>Ask questions about your uploaded dataset.</p>
 
-            <label>Dataset ID</label>
-            <input id="dataset" value="9fe7b70c-03b3-452f-b951-2d4d042dc678">
+            <label>Upload your dataset</label>
+<input type="file" id="file" accept=".csv,.xlsx">
+<input type="hidden" id="dataset">
+<button onclick="uploadFile()">Upload Dataset</button>
 
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
 
@@ -282,14 +284,48 @@ def chat_page():
         <script>
         let history = [];
         
-            async function sendMessage() {
+         async function uploadFile() {
+    const fileInput = document.getElementById("file");
+    const datasetInput = document.getElementById("dataset");
+
+    if (!fileInput.files.length) {
+        alert("Please select an Excel or CSV file.");
+        return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", fileInput.files[0]);
+
+    try {
+        const response = await fetch("/upload", {
+            method: "POST",
+            body: formData
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.detail || "Upload failed");
+        }
+
+        datasetInput.value = result.dataset.id;
+        history = [];
+document.getElementById("chat").textContent = "New dataset uploaded. Ask your first question.";
+        alert("Dataset uploaded successfully. You can now ask questions.");
+    } catch (error) {
+        alert("Upload error: " + error.message);
+    }
+}   
+            
+      async function sendMessage() {
                 const dataset_id = document.getElementById("dataset").value.trim();
                 const message = document.getElementById("message").value.trim();
                 const chat = document.getElementById("chat");
 
                 if (!dataset_id || !message) {
-                    alert("Enter your dataset ID and question.");
-                    return;
+    alert("Please upload a dataset and enter your question.");
+    return;
+}
                 }
 
                 chat.innerHTML += "\\n\\nYou: ";
