@@ -282,7 +282,13 @@ def generate_chart(request: ChartRequest):
             chart_config["chart_type"] = "line"
         x_column = chart_config["x_column"]
         y_column = chart_config["y_column"]
-
+        
+        if "by year" in request.message.lower() and "Month" in df.columns:
+            x_column = "Month"
+            
+        if "total active subscriptions" in request.message.lower() and "Total Active Subscriptions" in df.columns:
+            y_column = "Total Active Subscriptions"
+            
         if x_column not in df.columns or y_column not in df.columns:
             raise HTTPException(status_code=400, detail="Chart columns not found")
 
