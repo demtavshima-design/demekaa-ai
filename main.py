@@ -5,6 +5,7 @@ import pandas as pd
 from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import HTMLResponse
 from supabase import create_client, Client
 
 app = FastAPI(
@@ -210,3 +211,113 @@ def chat_with_dataset(request: ChatRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/app", response_class=HTMLResponse)
+def chat_page():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Demekaa AI Data Analyst</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            body {
+                font-family: Arial, sans-serif;
+                background: #f4f6f8;
+                margin: 0;
+                padding: 20px;
+            }
+            .container {
+                max-width: 650px;
+                margin: 30px auto;
+                background: white;
+                padding: 20px;
+                border-radius: 12px;
+            }
+            h2 { color: #183b56; }
+            input, button {
+                width: 100%;
+                box-sizing: border-box;
+                padding: 13px;
+                margin: 8px 0;
+                border-radius: 7px;
+                font-size: 15px;
+            }
+            input { border: 1px solid #ccc; }
+            button {
+                background: #183b56;
+                color: white;
+                border: none;
+                cursor: pointer;
+            }
+            #chat {
+                min-height: 220px;
+                padding: 12px;
+                background: #f4f6f8;
+                border-radius: 8px;
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }
+            .user { color: #183b56; margin: 12px 0; }
+            .ai { color: #187044; margin: 12px 0; }
+        </style>
+    </head>
+    <body>
+        <div class="container">
+            <h2>Demekaa AI Data Analyst</h2>
+            <p>Ask questions about your uploaded dataset.</p>
+
+            <label>Dataset ID</label>
+            <input id="dataset" value="9fe7b70c-03b3-452f-b951-2d4d042dc678">
+
+            <div id="chat">Your AI assistant is ready. Ask a question.</div>
+
+            <input id="message" placeholder="Ask a question about your data...">
+            <button onclick="sendMessage()">Send Message</button>
+        </div>
+
+        <script>
+            async function sendMessage() {
+                const dataset_id = document.getElementById("dataset").value.trim();
+                const message = document.getElementById("message").value.trim();
+                const chat = document.getElementById("chat");
+
+                if (!dataset_id || !message) {
+                    alert("Enter your dataset ID and question.");
+                    return;
+                }
+
+                chat.innerHTML += "\\n\\nYou: ";
+                const userText = document.createElement("span");
+                userText.textContent = message;
+                chat.appendChild(userText);
+
+                document.getElementById("message").value = "";
+                chat.innerHTML += "\\n\\nAI: Thinking...";
+
+                try {
+                    const response = await fetch("/chat", {
+                        method: "POST",
+                        headers: {"Content-Type": "application/json"},
+                        body: JSON.stringify({
+                            dataset_id: dataset_id,
+                            message: message
+                        })
+                    });
+
+                    const result = await response.json();
+
+                    if (!response.ok) {
+                        throw new Error(result.detail || "Request failed");
+                    }
+
+                    chat.innerHTML = "";
+                    chat.textContent = "You: " + message + "\\n\\nAI: " + result.answer;
+                } catch (error) {
+                    chat.textContent += "\\nError: " + error.message;
+                }
+            }
+        </script>
+    </body>
+    </html>
+    """
