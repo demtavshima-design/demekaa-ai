@@ -306,7 +306,7 @@ def chat_page():
                         headers: {"Content-Type": "application/json"},
                         body: JSON.stringify({
                             dataset_id: dataset_id,
-                            message: message
+                            message: message,
                             history: history
                         })
                     });
