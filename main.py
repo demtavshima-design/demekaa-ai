@@ -246,14 +246,18 @@ def generate_chart(request: ChartRequest):
 
         Dataset columns: {list(df.columns)}
 
-        Choose the best chart type and columns.
-        Return ONLY valid JSON in this format:
+        Choose the most suitable chart type based on the user's request:
+- Use "line" for trends over time.
+- Use "bar" for comparing values across categories or periods.
+- Use "pie" for showing proportions of categories.
+For pie charts, choose a categorical column for x_column and a numeric column for y_column.
+Return ONLY valid JSON in this format:
         {{
-            "chart_type": "line",
-            "x_column": "Month",
-            "y_column": "Total Active Subscriptions",
-            "title": "Monthly Subscriber Growth"
-        }}
+    "chart_type": "bar",
+    "x_column": "Month",
+    "y_column": "Total Active Subscriptions",
+    "title": "Monthly Subscriber Growth"
+}}
         """
 
         result = client.models.generate_content(
