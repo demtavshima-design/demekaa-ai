@@ -238,26 +238,30 @@ def generate_chart(request: ChartRequest):
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-        prompt = f"""
-        You are a data analyst.
-        The user wants a chart based on this dataset.
+                prompt = f"""
+        You are an expert data analyst.
 
         User request: {request.message}
 
         Dataset columns: {list(df.columns)}
 
-        Choose the most suitable chart type based on the user's request:
-- Use "line" for trends over time.
-- Use "bar" for comparing values across categories or periods.
-- Use "pie" for showing proportions of categories.
-For pie charts, choose a categorical column for x_column and a numeric column for y_column.
-Return ONLY valid JSON in this format:
+        Follow the user's explicitly requested chart type.
+        - If the user requests a pie chart, return "pie".
+        - If the user requests a bar chart, return "bar".
+        - If the user requests a line chart, return "line".
+        - If no chart type is specified, choose the most suitable type.
+
+        Use a date or month column for x_column when analysing trends over time.
+        Use a numeric column for y_column.
+        For pie charts, use meaningful categories. If the user requests a distribution by year and the dataset has monthly dates, use the month column as x_column so the data can be grouped by year.
+
+        Return ONLY valid JSON in this format:
         {{
-    "chart_type": "bar",
-    "x_column": "Month",
-    "y_column": "Total Active Subscriptions",
-    "title": "Monthly Subscriber Growth"
-}}
+            "chart_type": "pie",
+            "x_column": "Month",
+            "y_column": "Total Active Subscriptions",
+            "title": "Total Active Subscriptions by Year"
+        }}
         """
 
         result = client.models.generate_content(
@@ -266,7 +270,16 @@ Return ONLY valid JSON in this format:
         )
 
         chart_config = json.loads(result.text.strip().replace("```json", "").replace("```", ""))
+        
+        
+        user_message = request.message.lower()
 
+        if "pie" in user_message:
+            chart_config["chart_type"] = "pie"
+        elif "bar" in user_message:
+            chart_config["chart_type"] = "bar"
+        elif "line" in user_message:
+            chart_config["chart_type"] = "line"
         x_column = chart_config["x_column"]
         y_column = chart_config["y_column"]
 
@@ -274,7 +287,7 @@ Return ONLY valid JSON in this format:
             raise HTTPException(status_code=400, detail="Chart columns not found")
 
         if chart_config["chart_type"] == "pie":
-            if "month" in x_column.lower() or "date" in x_column.lower():
+            if "month" in x_column.lower() or "date" in x_column.lower() or x_column.lower() == "month":
                 dates = pd.to_datetime(df[x_column], errors="coerce")
 
                 chart_df = pd.DataFrame({
