@@ -284,6 +284,7 @@ def generate_chart(request: ChartRequest):
         
         
         user_message = request.message.lower()
+        
 
         if "pie" in user_message:
             chart_config["chart_type"] = "pie"
@@ -291,6 +292,7 @@ def generate_chart(request: ChartRequest):
             chart_config["chart_type"] = "bar"
         elif "line" in user_message:
             chart_config["chart_type"] = "line"
+            
         x_column = chart_config["x_column"]
         y_column = chart_config["y_column"]
         
@@ -305,7 +307,8 @@ def generate_chart(request: ChartRequest):
 
         if chart_config["chart_type"] == "pie":
             if "month" in x_column.lower() or "date" in x_column.lower() or x_column.lower() == "month":
-                dates = pd.to_datetime(df[x_column], errors="coerce")
+                dates = pd.to_datetime(df[x_column], format="%b-%y", errors="coerce")
+                                print("YEARLY DATE CHECK:", df[x_column].head(10).tolist(), dates.head(10).tolist())
 
                 chart_df = pd.DataFrame({
                     "Year": dates.dt.year,
