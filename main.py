@@ -2,7 +2,7 @@ import os
 import io
 import json
 import pandas as pd
-
+from google import genai
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from supabase import create_client, Client
 
