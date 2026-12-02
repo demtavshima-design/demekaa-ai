@@ -3,6 +3,7 @@ import io
 import json
 import pandas as pd
 from google import genai
+from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from supabase import create_client, Client
 
@@ -150,6 +151,59 @@ def analyze_dataset(dataset_id: str):
         return {
             "message": "Analysis completed successfully",
             "analysis": analysis
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+class ChatRequest(BaseModel):
+    dataset_id: str
+    message: str
+
+
+@app.post("/chat")
+def chat_with_dataset(request: ChatRequest):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", request.dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+        dataset = response.data[0]
+
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+        prompt = f"""
+        You are Demekaa AI Data Analyst.
+        Answer the user's question using only the dataset provided.
+        If the answer is not available, say so clearly.
+        Explain findings in simple language.
+
+        Dataset:
+        {json.dumps(dataset["data"])}
+
+        User question:
+        {request.message}
+        """
+
+        result = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt
+        )
+
+        return {
+            "message": "Chat response generated successfully",
+            "answer": result.text
         }
 
     except HTTPException:
