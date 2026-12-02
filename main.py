@@ -267,7 +267,7 @@ Return ONLY valid JSON in this format:
 
         chart_config = json.loads(result.text.strip().replace("```json", "").replace("```", ""))
 
-                        x_column = chart_config["x_column"]
+        x_column = chart_config["x_column"]
         y_column = chart_config["y_column"]
 
         if x_column not in df.columns or y_column not in df.columns:
