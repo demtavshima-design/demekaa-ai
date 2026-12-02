@@ -280,6 +280,8 @@ def chat_page():
         </div>
 
         <script>
+        let history = [];
+        
             async function sendMessage() {
                 const dataset_id = document.getElementById("dataset").value.trim();
                 const message = document.getElementById("message").value.trim();
@@ -305,6 +307,7 @@ def chat_page():
                         body: JSON.stringify({
                             dataset_id: dataset_id,
                             message: message
+                            history: history
                         })
                     });
 
@@ -314,10 +317,12 @@ def chat_page():
                         throw new Error(result.detail || "Request failed");
                     }
 
-                    chat.innerHTML = "";
-                    chat.textContent = "You: " + message + "\\n\\nAI: " + result.answer;
+                    
+                    history.push({ role: "user", content: message });
+history.push({ role: "assistant", content: result.answer });
+                    chat.textContent = chat.textContent.replace("AI: Thinking...", "AI: " + result.answer);
                 } catch (error) {
-                    chat.textContent += "\\nError: " + error.message;
+                    chat.textContent = chat.textContent.replace("AI: Thinking...", "AI error: " + error.message);
                 }
             }
         </script>
