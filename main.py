@@ -70,17 +70,18 @@ async def upload_dataset(file: UploadFile = File(...)):
             df = pd.read_csv(io.BytesIO(contents))
         else:
             df = pd.read_excel(io.BytesIO(contents), header=3)
-df = df.dropna(how="all")
 
-if "Month" in df.columns:
-    summary_labels = [
-        "Summary",
-        "Latest total active subscriptions",
-        "Earliest total active subscriptions (Jan-23)",
-        "Peak in series",
-        "Trough in series"
-    ]
-    df = df[~df["Month"].astype(str).str.strip().isin(summary_labels)]
+        df = df.dropna(how="all")
+
+        if "Month" in df.columns:
+            summary_labels = [
+                "Summary",
+                "Latest total active subscriptions",
+                "Earliest total active subscriptions (Jan-23)",
+                "Peak in series",
+                "Trough in series"
+            ]
+            df = df[~df["Month"].astype(str).str.strip().isin(summary_labels)]
         records = json.loads(
             df.to_json(orient="records", date_format="iso")
         )
