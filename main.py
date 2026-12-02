@@ -310,11 +310,7 @@ Return ONLY valid JSON in this format:
             "labels": labels,
             "values": values
         }
-            "chart_type": chart_config["chart_type"],
-            "title": chart_config["title"],
-            "labels": df[x_column].fillna("").astype(str).tolist(),
-            "values": pd.to_numeric(df[y_column], errors="coerce").astype(object).where(pd.notna(pd.to_numeric(df[y_column], errors="coerce")), None).tolist()
-        }
+            
 
     except HTTPException:
         raise
