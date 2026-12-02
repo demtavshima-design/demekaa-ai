@@ -164,7 +164,9 @@ class ChatRequest(BaseModel):
     message: str
     history: list[dict] = []
 
-
+class ChartRequest(BaseModel):
+    dataset_id: str
+    message: str
 @app.post("/chat")
 def chat_with_dataset(request: ChatRequest):
     try:
@@ -208,6 +210,70 @@ def chat_with_dataset(request: ChatRequest):
         return {
             "message": "Chat response generated successfully",
             "answer": result.text
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/chart")
+def generate_chart(request: ChartRequest):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", request.dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+        dataset = response.data[0]
+        df = pd.DataFrame(dataset["data"])
+
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+        prompt = f"""
+        You are a data analyst.
+        The user wants a chart based on this dataset.
+
+        User request: {request.message}
+
+        Dataset columns: {list(df.columns)}
+
+        Choose the best chart type and columns.
+        Return ONLY valid JSON in this format:
+        {{
+            "chart_type": "line",
+            "x_column": "Month",
+            "y_column": "Total Active Subscriptions",
+            "title": "Monthly Subscriber Growth"
+        }}
+        """
+
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt
+        )
+
+        chart_config = json.loads(result.text.strip().replace("```json", "").replace("```", ""))
+
+        x_column = chart_config["x_column"]
+        y_column = chart_config["y_column"]
+
+        if x_column not in df.columns or y_column not in df.columns:
+            raise HTTPException(status_code=400, detail="Chart columns not found")
+
+        return {
+            "chart_type": chart_config["chart_type"],
+            "title": chart_config["title"],
+            "labels": df[x_column].fillna("").astype(str).tolist(),
+            "values": pd.to_numeric(df[y_column], errors="coerce").fillna(0).tolist()
         }
 
     except HTTPException:
@@ -276,14 +342,14 @@ def chat_page():
 <button onclick="uploadFile()">Upload Dataset</button>
 
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
-
+<canvas id="chart" width="600" height="300"></canvas>
             <input id="message" placeholder="Ask a question about your data...">
             <button onclick="sendMessage()">Send Message</button>
         </div>
-
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
         <script>
         let history = [];
-        
+        let chartInstance = null;
          async function uploadFile() {
     const fileInput = document.getElementById("file");
     const datasetInput = document.getElementById("dataset");
@@ -357,6 +423,53 @@ document.getElementById("chat").textContent = "New dataset uploaded. Ask your fi
                     history.push({ role: "user", content: message });
 history.push({ role: "assistant", content: result.answer });
                     chat.textContent = chat.textContent.replace("AI: Thinking...", "AI: " + result.answer);
+                    if (/\\b(chart|plot|graph|visuali[sz]e)\\b/i.test(message)) {
+    try {
+        const chartResponse = await fetch("/chart", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+                dataset_id: dataset_id,
+                message: message
+            })
+        });
+
+        const chartData = await chartResponse.json();
+
+        if (!chartResponse.ok) {
+            throw new Error(chartData.detail || "Chart generation failed");
+        }
+
+        const ctx = document.getElementById("chart").getContext("2d");
+
+        if (chartInstance) {
+            chartInstance.destroy();
+        }
+
+        chartInstance = new Chart(ctx, {
+            type: chartData.chart_type,
+            data: {
+                labels: chartData.labels,
+                datasets: [{
+                    label: chartData.title,
+                    data: chartData.values
+                }]
+            },
+            options: {
+                responsive: true,
+                plugins: {
+                    title: {
+                        display: true,
+                        text: chartData.title
+                    }
+                }
+            }
+        });
+
+    } catch (chartError) {
+        chat.textContent += "\\n\\nChart error: " + chartError.message;
+    }
+}
                 } catch (error) {
                     chat.textContent = chat.textContent.replace("AI: Thinking...", "AI error: " + error.message);
                 }
