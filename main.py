@@ -326,7 +326,7 @@ document.getElementById("chat").textContent = "New dataset uploaded. Ask your fi
     alert("Please upload a dataset and enter your question.");
     return;
 }
-                }
+                
 
                 chat.innerHTML += "\\n\\nYou: ";
                 const userText = document.createElement("span");
