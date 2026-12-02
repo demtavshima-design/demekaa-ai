@@ -162,6 +162,7 @@ def analyze_dataset(dataset_id: str):
 class ChatRequest(BaseModel):
     dataset_id: str
     message: str
+    history: list[dict] = []
 
 
 @app.post("/chat")
@@ -186,6 +187,8 @@ def chat_with_dataset(request: ChatRequest):
 
         prompt = f"""
         You are Demekaa AI Data Analyst.
+        Previous conversation:
+{json.dumps(request.history)}
         Answer the user's question using only the dataset provided.
         If the answer is not available, say so clearly.
         Explain findings in simple language.
