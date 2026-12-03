@@ -2,6 +2,7 @@ import os
 import io
 import json
 import pandas as pd
+from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -571,9 +572,54 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
             media_type = "text/csv"
             filename = dataset["name"].rsplit(".", 1)[0] + ".csv"
 
-        elif file_format == "xlsx":
+                elif file_format == "xlsx":
             output = io.BytesIO()
-            df.to_excel(output, index=False)
+
+            with pd.ExcelWriter(output, engine="openpyxl") as writer:
+                df.to_excel(writer, index=False, sheet_name="Cleaned Data")
+
+                if not df.empty:
+                    data_sheet = writer.sheets["Cleaned Data"]
+                    chart_sheet = writer.book.create_sheet("Visualisations")
+
+                    numeric_columns = df.select_dtypes(include="number").columns.tolist()
+
+                    if numeric_columns:
+                        numeric_column = numeric_columns[0]
+                        numeric_index = df.columns.get_loc(numeric_column) + 1
+
+                        data = Reference(
+                            data_sheet,
+                            min_col=numeric_index,
+                            min_row=1,
+                            max_row=len(df) + 1
+                        )
+
+                        categories = Reference(
+                            data_sheet,
+                            min_col=1,
+                            min_row=2,
+                            max_row=len(df) + 1
+                        )
+
+                        bar_chart = BarChart()
+                        bar_chart.title = f"{numeric_column} - Bar Chart"
+                        bar_chart.add_data(data, titles_from_data=True)
+                        bar_chart.set_categories(categories)
+                        chart_sheet.add_chart(bar_chart, "A1")
+
+                        line_chart = LineChart()
+                        line_chart.title = f"{numeric_column} - Trend"
+                        line_chart.add_data(data, titles_from_data=True)
+                        line_chart.set_categories(categories)
+                        chart_sheet.add_chart(line_chart, "J1")
+
+                        pie_chart = PieChart()
+                        pie_chart.title = f"{numeric_column} - Pie Chart"
+                        pie_chart.add_data(data, titles_from_data=True)
+                        pie_chart.set_categories(categories)
+                        chart_sheet.add_chart(pie_chart, "A20")
+
             content = output.getvalue()
             media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             filename = dataset["name"].rsplit(".", 1)[0] + ".xlsx"
