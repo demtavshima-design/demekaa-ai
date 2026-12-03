@@ -528,15 +528,20 @@ document.getElementById("chart").parentElement.style.width = "100%";
                 }]
             },
             options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: {
-                    title: {
-                        display: true,
-                        text: chartData.title
-                    }
-                }
-            }
+    responsive: true,
+    maintainAspectRatio: false,
+    aspectRatio: chartData.chart_type === "pie" ? 1 : 2,
+    plugins: {
+        title: {
+            display: true,
+            text: chartData.title
+        },
+        legend: {
+            display: true,
+            position: "bottom"
+        }
+    }
+}
         });
 
     } catch (chartError) {
