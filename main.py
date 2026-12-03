@@ -510,7 +510,8 @@ history.push({ role: "assistant", content: result.answer });
         if (!chartResponse.ok) {
             throw new Error(chartData.detail || "Chart generation failed");
         }
-
+document.getElementById("chart").parentElement.style.display = "block";
+document.getElementById("chart").parentElement.style.width = "100%";
         const ctx = document.getElementById("chart").getContext("2d");
 
         if (chartInstance) {
