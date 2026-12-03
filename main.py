@@ -167,6 +167,11 @@ class ChatRequest(BaseModel):
 class ChartRequest(BaseModel):
     dataset_id: str
     message: str
+
+class CleaningRequest(BaseModel):
+    dataset_id: str
+    remove_duplicates: bool = True
+    missing_strategy: str = "none"
 @app.post("/chat")
 def chat_with_dataset(request: ChatRequest):
     try:
@@ -350,6 +355,197 @@ def generate_chart(request: ChartRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/cleaning-report/{dataset_id}")
+def cleaning_report(dataset_id: str):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found"
+            )
+
+        dataset = response.data[0]
+        df = pd.DataFrame(dataset["data"])
+
+        missing_values = {
+            column: int(df[column].isna().sum())
+            for column in df.columns
+        }
+
+        blank_cells = {
+            column: int(
+                df[column].astype("string").str.strip().eq("").sum()
+            )
+            for column in df.columns
+        }
+
+        duplicate_rows = int(df.duplicated().sum())
+
+        mixed_type_columns = {}
+
+        for column in df.columns:
+            types = (
+                df[column]
+                .dropna()
+                .map(lambda value: type(value).__name__)
+                .unique()
+                .tolist()
+            )
+
+            if len(types) > 1:
+                mixed_type_columns[column] = types
+
+        date_issues = {}
+
+        for column in df.columns:
+            if "date" in column.lower() or "month" in column.lower():
+                values = df[column].dropna().astype(str).str.strip()
+                values = values[values != ""]
+
+                if len(values) > 0:
+                    parsed = pd.to_datetime(
+                        values,
+                        errors="coerce",
+                        format="mixed"
+                    )
+
+                    invalid_count = int(parsed.isna().sum())
+
+                    if invalid_count > 0:
+                        date_issues[column] = invalid_count
+
+        return {
+            "message": "Dataset inspection completed",
+            "dataset_name": dataset["name"],
+            "row_count": len(df),
+            "column_count": len(df.columns),
+            "missing_values": missing_values,
+            "blank_cells": blank_cells,
+            "duplicate_rows": duplicate_rows,
+            "mixed_type_columns": mixed_type_columns,
+            "date_issues": date_issues
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+@app.post("/clean-dataset")
+def clean_dataset(request: CleaningRequest):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", request.dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(
+                status_code=404,
+                detail="Dataset not found"
+            )
+
+        dataset = response.data[0]
+        df = pd.DataFrame(dataset["data"])
+
+        original_rows = len(df)
+
+        # Treat blank cells as missing values
+        df = df.replace(r"^\s*$", pd.NA, regex=True)
+
+        missing_before = int(df.isna().sum().sum())
+        duplicates_found = int(df.duplicated().sum())
+
+        # Remove duplicate rows
+        if request.remove_duplicates:
+            df = df.drop_duplicates()
+
+        duplicates_removed = (
+            duplicates_found if request.remove_duplicates else 0
+        )
+
+        # Handle missing values
+        strategy = request.missing_strategy.lower()
+
+        if strategy == "drop":
+            df = df.dropna()
+
+        elif strategy in ["mean", "median", "mode"]:
+            for column in df.columns:
+                if strategy == "mean" and pd.api.types.is_numeric_dtype(df[column]):
+                    fill_value = df[column].mean()
+
+                elif strategy == "median" and pd.api.types.is_numeric_dtype(df[column]):
+                    fill_value = df[column].median()
+
+                else:
+                    modes = df[column].mode()
+                    fill_value = modes.iloc[0] if not modes.empty else None
+
+                if fill_value is not None and pd.notna(fill_value):
+                    df[column] = df[column].fillna(fill_value)
+
+        elif strategy != "none":
+            raise HTTPException(
+                status_code=400,
+                detail="Choose none, drop, mean, median or mode"
+            )
+
+        # Prepare cleaned data
+        cleaned_records = json.loads(
+            df.to_json(orient="records", date_format="iso")
+        )
+
+        cleaned_name = "Cleaned_" + dataset["name"]
+
+        # Save cleaned dataset separately
+        saved = supabase.table("datasets").insert({
+            "name": cleaned_name,
+            "file_type": dataset["file_type"],
+            "columns": list(df.columns),
+            "row_count": len(df),
+            "data": cleaned_records
+        }).execute()
+
+        if not saved.data:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not save cleaned dataset"
+            )
+
+        return {
+            "message": "Dataset cleaned and saved successfully",
+            "original_dataset_id": request.dataset_id,
+            "cleaned_dataset_id": saved.data[0]["id"],
+            "original_rows": original_rows,
+            "cleaned_rows": len(df),
+            "duplicates_found": duplicates_found,
+            "duplicates_removed": duplicates_removed,
+            "missing_cells_before": missing_before,
+            "missing_cells_after": int(df.isna().sum().sum()),
+            "cleaned_dataset_name": cleaned_name
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 @app.get("/app", response_class=HTMLResponse)
 def chat_page():
     return """
