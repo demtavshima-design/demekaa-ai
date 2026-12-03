@@ -411,7 +411,7 @@ def chat_page():
 <button onclick="uploadFile()">Upload Dataset</button>
 
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
-<div style="position: relative; width: 100%; max-width: 600px; height: 300px; margin: 20px auto;">
+<div id="chart-container" style="position: relative; width: 100%; max-width: 600px; height: 350px; margin: 20px auto;">
     <canvas id="chart"></canvas>
 </div>
             <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
