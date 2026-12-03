@@ -546,6 +546,59 @@ def clean_dataset(request: CleaningRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/download-cleaned/{dataset_id}")
+def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
+    try:
+        supabase = get_supabase()
+
+        response = (
+            supabase.table("datasets")
+            .select("*")
+            .eq("id", dataset_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not response.data:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+
+        dataset = response.data[0]
+        df = pd.DataFrame(dataset["data"])
+
+        if file_format == "csv":
+            content = df.to_csv(index=False)
+            media_type = "text/csv"
+            filename = dataset["name"].rsplit(".", 1)[0] + ".csv"
+
+        elif file_format == "xlsx":
+            output = io.BytesIO()
+            df.to_excel(output, index=False)
+            content = output.getvalue()
+            media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            filename = dataset["name"].rsplit(".", 1)[0] + ".xlsx"
+
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Choose csv or xlsx"
+            )
+
+        from fastapi.responses import Response
+
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            }
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/app", response_class=HTMLResponse)
 def chat_page():
     return """
@@ -841,7 +894,8 @@ async function cleanDataset() {
             <p>Duplicates removed: ${result.duplicates_removed}</p>
             <p>Missing cells before: ${result.missing_cells_before}</p>
             <p>Missing cells after: ${result.missing_cells_after}</p>
-            <p>Cleaned dataset ID: ${result.cleaned_dataset_id}</p>
+            <button onclick="window.location.href='/download-cleaned/${result.cleaned_dataset_id}?file_format=csv'">Download CSV</button>
+<button onclick="window.location.href='/download-cleaned/${result.cleaned_dataset_id}?file_format=xlsx'">Download Excel</button>
         `;
 
     } catch (error) {
