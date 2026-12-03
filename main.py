@@ -572,7 +572,7 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
             media_type = "text/csv"
             filename = dataset["name"].rsplit(".", 1)[0] + ".csv"
 
-                elif file_format == "xlsx":
+        elif file_format == "xlsx":
             output = io.BytesIO()
 
             with pd.ExcelWriter(output, engine="openpyxl") as writer:
