@@ -411,7 +411,9 @@ def chat_page():
 <button onclick="uploadFile()">Upload Dataset</button>
 
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
-<canvas id="chart" width="600" height="300"></canvas>
+<div style="position: relative; width: 100%; max-width: 600px; height: 300px; margin: 20px auto;">
+    <canvas id="chart"></canvas>
+</div>
             <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
             <button onclick="sendMessage()">Send Message</button>
         </div>
@@ -526,6 +528,7 @@ history.push({ role: "assistant", content: result.answer });
             },
             options: {
                 responsive: true,
+                maintainAspectRatio: false,
                 plugins: {
                     title: {
                         display: true,
