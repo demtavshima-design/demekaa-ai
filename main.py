@@ -605,7 +605,26 @@ def chat_page():
 <input type="file" id="file" accept=".csv,.xlsx">
 <input type="hidden" id="dataset">
 <button onclick="uploadFile()">Upload Dataset</button>
+<hr>
+<h3>Dataset Cleaning</h3>
 
+<button onclick="inspectDataset()">Inspect Dataset</button>
+
+<div id="cleaning-report"></div>
+
+<label>How should missing values be handled?</label>
+<select id="missing-strategy">
+    <option value="none">Leave them unchanged</option>
+    <option value="drop">Remove rows with missing values</option>
+    <option value="mean">Fill with mean</option>
+    <option value="median">Fill with median</option>
+    <option value="mode">Fill with mode</option>
+</select>
+
+<button onclick="cleanDataset()">Clean Dataset</button>
+
+<div id="cleaning-result"></div>
+<hr>
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
 <div id="chart-container" style="position: relative; width: 100%; max-width: 600px; height: 350px; margin: 20px auto;">
     <canvas id="chart"></canvas>
@@ -748,6 +767,87 @@ document.getElementById("chart").parentElement.style.width = "100%";
                     chat.textContent = chat.textContent.replace("AI: Thinking...", "AI error: " + error.message);
                 }
             }
+async function inspectDataset() {
+    const datasetId = document.getElementById("dataset").value;
+    const reportDiv = document.getElementById("cleaning-report");
+
+    if (!datasetId) {
+        alert("Please upload a dataset first.");
+        return;
+    }
+
+    reportDiv.innerHTML = "Inspecting dataset...";
+
+    try {
+        const response = await fetch(`/cleaning-report/${datasetId}`);
+        const report = await response.json();
+
+        if (!response.ok) {
+            throw new Error(report.detail || "Inspection failed");
+        }
+
+        reportDiv.innerHTML = `
+            <h4>Dataset Inspection Report</h4>
+            <p>Rows: ${report.row_count}</p>
+            <p>Columns: ${report.column_count}</p>
+            <p>Missing values: ${JSON.stringify(report.missing_values)}</p>
+            <p>Blank cells: ${JSON.stringify(report.blank_cells)}</p>
+            <p>Duplicate rows: ${report.duplicate_rows}</p>
+            <p>Mixed-type columns: ${JSON.stringify(report.mixed_type_columns)}</p>
+            <p>Date issues: ${JSON.stringify(report.date_issues)}</p>
+        `;
+
+    } catch (error) {
+        reportDiv.innerHTML = "Inspection error: " + error.message;
+    }
+}
+
+async function cleanDataset() {
+    const datasetId = document.getElementById("dataset").value;
+    const strategy = document.getElementById("missing-strategy").value;
+    const resultDiv = document.getElementById("cleaning-result");
+
+    if (!datasetId) {
+        alert("Please upload a dataset first.");
+        return;
+    }
+
+    resultDiv.innerHTML = "Cleaning dataset...";
+
+    try {
+        const response = await fetch("/clean-dataset", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                dataset_id: datasetId,
+                remove_duplicates: true,
+                missing_strategy: strategy
+            })
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.detail || "Cleaning failed");
+        }
+
+        resultDiv.innerHTML = `
+            <h4>Cleaning Completed</h4>
+            <p>Original rows: ${result.original_rows}</p>
+            <p>Cleaned rows: ${result.cleaned_rows}</p>
+            <p>Duplicates found: ${result.duplicates_found}</p>
+            <p>Duplicates removed: ${result.duplicates_removed}</p>
+            <p>Missing cells before: ${result.missing_cells_before}</p>
+            <p>Missing cells after: ${result.missing_cells_after}</p>
+            <p>Cleaned dataset ID: ${result.cleaned_dataset_id}</p>
+        `;
+
+    } catch (error) {
+        resultDiv.innerHTML = "Cleaning error: " + error.message;
+    }
+}
 
                         document.getElementById("message").addEventListener("keydown", function(event) {
                 if (event.key === "Enter" && !event.shiftKey) {
