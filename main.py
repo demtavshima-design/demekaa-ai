@@ -308,7 +308,7 @@ def generate_chart(request: ChartRequest):
         if chart_config["chart_type"] == "pie":
             if "month" in x_column.lower() or "date" in x_column.lower() or x_column.lower() == "month":
                 dates = pd.to_datetime(df[x_column], format="%b-%y", errors="coerce")
-                                print("YEARLY DATE CHECK:", df[x_column].head(10).tolist(), dates.head(10).tolist())
+                                
 
                 chart_df = pd.DataFrame({
                     "Year": dates.dt.year,
