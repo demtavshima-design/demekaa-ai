@@ -412,7 +412,7 @@ def chat_page():
 
             <div id="chat">Your AI assistant is ready. Ask a question.</div>
 <canvas id="chart" width="600" height="300"></canvas>
-            <input id="message" placeholder="Ask a question about your data...">
+            <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
             <button onclick="sendMessage()">Send Message</button>
         </div>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
@@ -543,6 +543,13 @@ history.push({ role: "assistant", content: result.answer });
                     chat.textContent = chat.textContent.replace("AI: Thinking...", "AI error: " + error.message);
                 }
             }
+
+                        document.getElementById("message").addEventListener("keydown", function(event) {
+                if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    sendMessage();
+                }
+            });
         </script>
     </body>
     </html>
