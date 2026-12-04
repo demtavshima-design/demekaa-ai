@@ -1293,6 +1293,7 @@ def clean_dataset(request: CleaningRequest):
 
 
 
+
 @app.get("/download-cleaned/{dataset_id}")
 def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
     import csv
@@ -1332,12 +1333,11 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
         dataset = response.data[0]
         dataset_name = dataset["name"]
 
-if dataset_name.lower().endswith(".csv.gz"):
-    original_name = dataset_name[:-7]
-else:
-    original_name = os.path.splitext(dataset_name)[0]
+        if dataset_name.lower().endswith(".csv.gz"):
+            original_name = dataset_name[:-7]
+        else:
+            original_name = os.path.splitext(dataset_name)[0]
 
-        # Download the stored file to temporary disk storage
         if dataset.get("storage_path"):
             source_path = download_storage_file(
                 supabase,
@@ -1345,7 +1345,6 @@ else:
                 dataset["name"]
             )
 
-        # Prepare a normal CSV file for download
         if file_format == "csv":
             output_file = tempfile.NamedTemporaryFile(
                 delete=False,
@@ -1384,9 +1383,7 @@ else:
                 background=BackgroundTask(cleanup_files)
             )
 
-        # Create an Excel workbook using low-memory write-only mode
         workbook = Workbook(write_only=True)
-
         data_sheet = workbook.create_sheet("Cleaned Data")
         chart_sheet = workbook.create_sheet("Visualisations")
 
@@ -1411,7 +1408,6 @@ else:
 
         category_totals = {}
         numeric_column = None
-        rows_written = 0
         maximum_categories = 100
 
         def excel_value(value):
@@ -1432,7 +1428,6 @@ else:
             if input_file:
                 reader = csv.DictReader(input_file)
                 columns = reader.fieldnames or columns
-
                 data_sheet.append(columns)
 
                 for row in reader:
@@ -1440,16 +1435,13 @@ else:
                         excel_value(row.get(column))
                         for column in columns
                     ]
-
                     data_sheet.append(values)
-                    rows_written += 1
 
                     if len(columns) >= 2:
                         category = str(row.get(columns[0], "")).strip()
                         if not category:
                             continue
 
-                        # Find the first numeric column
                         if numeric_column is None:
                             for column in columns[1:]:
                                 try:
@@ -1481,19 +1473,15 @@ else:
             else:
                 data_sheet.append(columns)
 
-                rows = dataset.get("data", [])
-
-                for row in rows:
+                for row in dataset.get("data", []):
                     values = [
                         excel_value(row.get(column))
                         for column in columns
                     ]
                     data_sheet.append(values)
-                    rows_written += 1
 
                     if len(columns) >= 2:
                         category = str(row.get(columns[0], "")).strip()
-
                         if not category:
                             continue
 
@@ -1529,7 +1517,6 @@ else:
             if input_file:
                 input_file.close()
 
-        # Add chart summary data
         chart_sheet.append(["Category", numeric_column or "Value"])
 
         for category, total in category_totals.items():
@@ -1567,9 +1554,10 @@ else:
             pie_chart.add_data(data, titles_from_data=True)
             pie_chart.set_categories(categories)
             chart_sheet.add_chart(pie_chart, "D38")
-
         else:
-            chart_sheet.append(["No suitable numeric data was found for charts."])
+            chart_sheet.append(
+                ["No suitable numeric data was found for charts."]
+            )
 
         output_file = tempfile.NamedTemporaryFile(
             delete=False,
@@ -1594,6 +1582,7 @@ else:
     except Exception as e:
         cleanup_files()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.get("/app", response_class=HTMLResponse)
