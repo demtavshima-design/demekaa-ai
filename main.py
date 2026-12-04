@@ -17,7 +17,12 @@ from supabase import create_client, Client
 app = FastAPI(
     title="Demekaa AI Data Analyst",
     description="AI-powered data analysis assistant",
-    version="1.0.0"
+    version="1.0.0",
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False
+    }
 )
 
 def get_supabase() -> Client:
