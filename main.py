@@ -798,7 +798,16 @@ document.getElementById("chat").textContent = "New dataset uploaded. Ask your fi
                         })
                     });
 
-                    const result = await response.json();
+                    const responseText = await response.text();
+let result;
+
+try {
+    result = JSON.parse(responseText);
+} catch {
+    throw new Error(
+        `Server returned an invalid response. HTTP status: ${response.status}. Details: ${responseText.slice(0, 200)}`
+    );
+}
 
                     if (!response.ok) {
                         throw new Error(result.detail || "Request failed");
