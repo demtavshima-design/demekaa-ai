@@ -1,8 +1,12 @@
 import os
 import io
 import json
+import uuid
+import tempfile
+from urllib.request import urlopen
 import pandas as pd
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException
@@ -27,6 +31,271 @@ def get_supabase() -> Client:
 
     return create_client(url, key)
 
+def download_storage_file(supabase, storage_path, filename):
+    signed_result = (
+        supabase.storage
+        .from_("datasets")
+        .create_signed_url(storage_path, 3600)
+    )
+
+    signed_url = signed_result["signedURL"]
+
+    if not signed_url.startswith("http"):
+        signed_url = os.getenv("SUPABASE_URL").rstrip("/") + signed_url
+
+    suffix = os.path.splitext(filename)[1]
+
+    temporary_file = tempfile.NamedTemporaryFile(
+        delete=False,
+        suffix=suffix
+    )
+
+    try:
+        with urlopen(signed_url, timeout=120) as response:
+            while True:
+                chunk = response.read(1024 * 1024)
+
+                if not chunk:
+                    break
+
+                temporary_file.write(chunk)
+
+        temporary_file.close()
+        return temporary_file.name
+
+    except Exception:
+        temporary_file.close()
+        if os.path.exists(temporary_file.name):
+            os.remove(temporary_file.name)
+        raise
+
+def inspect_stored_file(supabase, storage_path, filename, extension):
+    temporary_path = download_storage_file(
+        supabase,
+        storage_path,
+        filename
+    )
+
+    try:
+        if extension == "xlsx":
+            workbook = load_workbook(
+                temporary_path,
+                read_only=True,
+                data_only=True
+            )
+
+            sheet_names = workbook.sheetnames
+            columns = []
+            total_rows = 0
+
+            for sheet_name in sheet_names:
+                sheet = workbook[sheet_name]
+                header_row = None
+                headers = []
+
+                for row_number, row in enumerate(
+                    sheet.iter_rows(min_row=1, max_row=10, values_only=True),
+                    start=1
+                ):
+                    filled = [value for value in row if value is not None]
+
+                    if len(filled) > len(headers):
+                        headers = list(filled)
+                        header_row = row_number
+
+                if not columns:
+                    columns = [str(value) for value in headers]
+
+                total_rows += max(
+                    sheet.max_row - (header_row or 1),
+                    0
+                )
+
+            workbook.close()
+
+        else:
+            import csv
+
+            sheet_names = []
+            with open(
+                temporary_path,
+                "r",
+                newline="",
+                encoding="utf-8-sig"
+            ) as csv_file:
+                reader = csv.reader(csv_file)
+                columns = next(reader, [])
+                total_rows = sum(1 for _ in reader)
+
+        return {
+            "columns": columns,
+            "row_count": total_rows,
+            "sheet_names": sheet_names
+        }
+
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def iter_stored_batches(supabase, storage_path, filename, extension, batch_size=5000):
+    temporary_path = download_storage_file(
+        supabase,
+        storage_path,
+        filename
+    )
+
+    try:
+        if extension == "csv":
+            for batch in pd.read_csv(
+                temporary_path,
+                chunksize=batch_size,
+                low_memory=False
+            ):
+                yield batch
+
+        elif extension == "xlsx":
+            workbook = load_workbook(
+                temporary_path,
+                read_only=True,
+                data_only=True
+            )
+
+            try:
+                for sheet_name in workbook.sheetnames:
+                    sheet = workbook[sheet_name]
+                    rows = sheet.iter_rows(values_only=True)
+
+                    headers = next(rows, None)
+
+                    if not headers:
+                        continue
+
+                    columns = [
+                        str(value) if value is not None else f"Column_{i + 1}"
+                        for i, value in enumerate(headers)
+                    ]
+
+                    batch = []
+
+                    for row in rows:
+                        batch.append(row)
+
+                        if len(batch) >= batch_size:
+                            yield pd.DataFrame(batch, columns=columns)
+                            batch = []
+
+                    if batch:
+                        yield pd.DataFrame(batch, columns=columns)
+
+            finally:
+                workbook.close()
+
+        else:
+            raise ValueError("Unsupported file format")
+
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def save_file_to_storage(supabase, file, filename, extension):
+    storage_path = f"{uuid.uuid4()}/{filename}"
+
+    if extension == "xlsx":
+        content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    else:
+        content_type = "text/csv"
+
+    file.file.seek(0)
+
+    supabase.storage.from_("datasets").upload(
+        path=storage_path,
+        file=file.file,
+        file_options={"content-type": content_type}
+    )
+
+    return storage_path
+
+def inspect_excel_file(file):
+    file.file.seek(0)
+
+    workbook = load_workbook(
+        file.file,
+        read_only=True,
+        data_only=True
+    )
+
+    sheet_names = workbook.sheetnames
+    sheet_info = {}
+    columns = []
+
+    for sheet_name in sheet_names:
+        sheet = workbook[sheet_name]
+
+        header_row = None
+        headers = []
+
+        for row_number, row in enumerate(
+            sheet.iter_rows(min_row=1, max_row=10, values_only=True),
+            start=1
+        ):
+            filled = [value for value in row if value is not None]
+
+            if len(filled) > len(headers):
+                headers = list(filled)
+                header_row = row_number
+
+        sheet_info[sheet_name] = {
+            "row_count": max(sheet.max_row - (header_row or 1), 0),
+            "columns": [str(value) for value in headers]
+        }
+
+        if not columns:
+            columns = [str(value) for value in headers]
+
+    workbook.close()
+    file.file.seek(0)
+
+    return sheet_names, sheet_info, columns
+
+@app.post("/prepare-upload")
+def prepare_upload(filename: str, extension: str):
+    try:
+        if extension.lower() not in ["csv", "xlsx"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Only CSV and XLSX files are supported"
+            )
+
+        safe_filename = os.path.basename(filename)
+        storage_path = f"{uuid.uuid4()}/{safe_filename}"
+
+        supabase = get_supabase()
+
+        signed_upload = (
+            supabase.storage
+            .from_("datasets")
+            .create_signed_upload_url(storage_path)
+        )
+
+        project_url = os.getenv("SUPABASE_URL").rstrip("/")
+        project_ref = project_url.replace("https://", "").split(".")[0]
+
+        return {
+            "path": storage_path,
+            "token": signed_upload.token,
+            "upload_endpoint": (
+                f"https://{project_ref}.storage.supabase.co/storage/v1/upload/resumable"
+            ),
+            "publishable_key": os.getenv("SUPABASE_PUBLISHABLE_KEY")
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/")
 def home():
@@ -120,9 +389,12 @@ async def upload_dataset(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/analyze/{dataset_id}")
 def analyze_dataset(dataset_id: str):
     try:
+        import math
+
         supabase = get_supabase()
 
         response = (
@@ -134,28 +406,125 @@ def analyze_dataset(dataset_id: str):
         )
 
         if not response.data:
-            raise HTTPException(
-                status_code=404,
-                detail="Dataset not found"
-            )
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
-        df = pd.DataFrame(dataset["data"])
 
-        numeric_df = df.apply(pd.to_numeric, errors="coerce")
-        numeric_df = numeric_df.dropna(axis=1, how="all")
+        # Support older datasets stored directly in the database
+        if not dataset.get("storage_path"):
+            df = pd.DataFrame(dataset.get("data", []))
+            numeric_df = df.apply(pd.to_numeric, errors="coerce")
+            numeric_df = numeric_df.dropna(axis=1, how="all")
 
-        analysis = {
-            "dataset_name": dataset["name"],
-            "row_count": len(df),
-            "columns": list(df.columns),
-            "missing_values": df.isnull().sum().to_dict(),
-            "numeric_summary": (
+            numeric_summary = (
                 json.loads(numeric_df.describe().round(2).to_json())
                 if len(numeric_df.columns) > 0
                 else {}
             )
-        }
+
+            analysis = {
+                "dataset_name": dataset["name"],
+                "row_count": len(df),
+                "columns": list(df.columns),
+                "missing_values": df.isnull().sum().to_dict(),
+                "numeric_summary": numeric_summary
+            }
+
+        else:
+            missing_values = {
+                column: 0
+                for column in dataset.get("columns", [])
+            }
+
+            numeric_stats = {}
+            row_count = 0
+
+            for batch in iter_stored_batches(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"],
+                dataset["file_type"]
+            ):
+                row_count += len(batch)
+
+                for column in batch.columns:
+                    missing_values[column] = (
+                        missing_values.get(column, 0)
+                        + int(batch[column].isna().sum())
+                    )
+
+                    numeric = pd.to_numeric(
+                        batch[column],
+                        errors="coerce"
+                    ).dropna()
+
+                    if numeric.empty:
+                        continue
+
+                    chunk_count = len(numeric)
+                    chunk_mean = float(numeric.mean())
+                    chunk_m2 = float(
+                        ((numeric - chunk_mean) ** 2).sum()
+                    )
+
+                    if column not in numeric_stats:
+                        numeric_stats[column] = {
+                            "count": 0,
+                            "mean": 0.0,
+                            "m2": 0.0,
+                            "min": float(numeric.min()),
+                            "max": float(numeric.max())
+                        }
+
+                    stats = numeric_stats[column]
+                    old_count = stats["count"]
+                    new_count = old_count + chunk_count
+                    delta = chunk_mean - stats["mean"]
+
+                    stats["mean"] += delta * chunk_count / new_count
+
+                    stats["m2"] += (
+                        chunk_m2
+                        + delta ** 2 * old_count * chunk_count / new_count
+                    )
+
+                    stats["count"] = new_count
+                    stats["min"] = min(
+                        stats["min"],
+                        float(numeric.min())
+                    )
+                    stats["max"] = max(
+                        stats["max"],
+                        float(numeric.max())
+                    )
+
+            numeric_summary = {
+                "count": {},
+                "mean": {},
+                "std": {},
+                "min": {},
+                "max": {}
+            }
+
+            for column, stats in numeric_stats.items():
+                count = stats["count"]
+
+                numeric_summary["count"][column] = count
+                numeric_summary["mean"][column] = round(stats["mean"], 2)
+                numeric_summary["std"][column] = (
+                    round(math.sqrt(max(stats["m2"] / (count - 1), 0)), 2)
+                    if count > 1 else None
+                )
+                numeric_summary["min"][column] = stats["min"]
+                numeric_summary["max"][column] = stats["max"]
+
+            analysis = {
+                "dataset_name": dataset["name"],
+                "row_count": row_count,
+                "columns": dataset.get("columns", []),
+                "missing_values": missing_values,
+                "numeric_summary": numeric_summary
+            }
 
         supabase.table("analysis_reports").insert({
             "dataset_id": dataset_id,
@@ -186,6 +555,60 @@ class CleaningRequest(BaseModel):
     dataset_id: str
     remove_duplicates: bool = True
     missing_strategy: str = "none"
+
+class CompleteUploadRequest(BaseModel):
+    path: str
+    filename: str
+    extension: str
+
+@app.post("/complete-upload")
+def complete_upload(request: CompleteUploadRequest):
+    try:
+        extension = request.extension.lower()
+
+        if extension not in ["csv", "xlsx"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported file type"
+            )
+
+        supabase = get_supabase()
+
+        file_info = inspect_stored_file(
+            supabase,
+            request.path,
+            request.filename,
+            extension
+        )
+
+        result = supabase.table("datasets").insert({
+            "name": request.filename,
+            "file_type": extension,
+            "columns": file_info["columns"],
+            "row_count": file_info["row_count"],
+            "data": [],
+            "storage_path": request.path,
+            "sheet_names": file_info["sheet_names"]
+        }).execute()
+
+        if not result.data:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not register uploaded file"
+            )
+
+        return {
+            "message": "File uploaded and inspected successfully",
+            "dataset": result.data[0]
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+        
+
 @app.post("/chat")
 def chat_with_dataset(request: ChatRequest):
     try:
@@ -204,33 +627,67 @@ def chat_with_dataset(request: ChatRequest):
 
         dataset = response.data[0]
 
+        # Older datasets are stored directly in the database
+        if not dataset.get("storage_path"):
+            sample_data = dataset.get("data", [])[:100]
+            columns = dataset.get("columns", [])
+
+        else:
+            sample_data = []
+            columns = dataset.get("columns", [])
+
+            # Read a small sample instead of sending the full workbook to Gemini
+            for batch in iter_stored_batches(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"],
+                dataset["file_type"]
+            ):
+                remaining = 100 - len(sample_data)
+
+                if remaining <= 0:
+                    break
+
+                sample_data.extend(
+                    batch.head(remaining).to_dict(orient="records")
+                )
+
+                if len(sample_data) >= 100:
+                    break
+
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
         prompt = f"""
-        You are Demekaa AI Data Analyst.
-        Previous conversation:
-{json.dumps(request.history)}
+You are Demekaa AI Data Analyst.
 
+Previous conversation:
+{json.dumps(request.history[-6:])}
 
-        Answer the user's question using only the dataset provided.
-        If the answer is not available, say so clearly.
-        Explain findings in simple language.
-        
+Answer the user's question using only the dataset information provided.
+If the answer is not available in the sample, clearly say that the sample
+does not contain enough information.
 
-        IMPORTANT CHART INSTRUCTIONS:
-        If the user requests a chart, graph, plot, or visualisation, do not say you are unable to generate charts.
-        Chart rendering is handled separately by the application's chart feature.
-        Briefly acknowledge the requested chart and explain what it will show.
-        Do not claim that the chart has been generated unless the application confirms it.
-        For yearly analysis using monthly data, explain that the monthly records can be grouped by year.
-        
+Explain findings in simple language.
 
-        Dataset:
-        {json.dumps(dataset["data"])}
+IMPORTANT:
+- The dataset may contain many more rows than the sample provided.
+- Do not present sample findings as totals or conclusions for the entire dataset.
+- Do not invent figures or calculations.
+- If the user asks for a chart, acknowledge the request. Chart generation
+  is handled separately by the application's chart feature.
+- For yearly analysis using monthly data, explain that records can be grouped by year.
 
-        User question:
-        {request.message}
-        """
+Dataset name: {dataset["name"]}
+Total registered rows: {dataset.get("row_count", "Unknown")}
+Dataset columns: {json.dumps(columns)}
+Sample rows provided: {len(sample_data)}
+
+Dataset sample:
+{json.dumps(sample_data, default=str)}
+
+User question:
+{request.message}
+"""
 
         result = client.models.generate_content(
             model="gemini-3.5-flash-lite",
@@ -246,6 +703,7 @@ def chat_with_dataset(request: ChatRequest):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/chart")
 def generate_chart(request: ChartRequest):
@@ -264,46 +722,47 @@ def generate_chart(request: ChartRequest):
             raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
-        df = pd.DataFrame(dataset["data"])
+        columns = dataset.get("columns", [])
 
+        # Ask Gemini to select the chart fields using column names only
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
         prompt = f"""
-        You are an expert data analyst.
+You are an expert data analyst.
 
-        User request: {request.message}
+User request: {request.message}
 
-        Dataset columns: {list(df.columns)}
+Dataset columns: {json.dumps(columns)}
 
-        Follow the user's explicitly requested chart type.
-        - If the user requests a pie chart, return "pie".
-        - If the user requests a bar chart, return "bar".
-        - If the user requests a line chart, return "line".
-        - If no chart type is specified, choose the most suitable type.
+Choose the most suitable chart configuration.
 
-        Use a date or month column for x_column when analysing trends over time.
-        Use a numeric column for y_column.
-        For pie charts, use meaningful categories. If the user requests a distribution by year and the dataset has monthly dates, use the month column as x_column so the data can be grouped by year.
+Rules:
+- Use only column names supplied above.
+- Follow the requested chart type: pie, bar or line.
+- Use a date or month column for time trends.
+- Use a numeric column for y_column.
+- For a yearly distribution from monthly data, use the date/month column
+  as x_column. The application will group the records by year.
 
-        Return ONLY valid JSON in this format:
-        {{
-            "chart_type": "pie",
-            "x_column": "Month",
-            "y_column": "Total Active Subscriptions",
-            "title": "Total Active Subscriptions by Year"
-        }}
-        """
+Return ONLY valid JSON:
+{{
+    "chart_type": "bar",
+    "x_column": "Category",
+    "y_column": "Sales",
+    "title": "Sales by Category"
+}}
+"""
 
         result = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt
         )
 
-        chart_config = json.loads(result.text.strip().replace("```json", "").replace("```", ""))
-        
-        
+        response_text = result.text.strip()
+        response_text = response_text.replace("```json", "").replace("```", "").strip()
+        chart_config = json.loads(response_text)
+
         user_message = request.message.lower()
-        
 
         if "pie" in user_message:
             chart_config["chart_type"] = "pie"
@@ -311,66 +770,130 @@ def generate_chart(request: ChartRequest):
             chart_config["chart_type"] = "bar"
         elif "line" in user_message:
             chart_config["chart_type"] = "line"
-            
-        x_column = chart_config["x_column"]
-        y_column = chart_config["y_column"]
-        
-        if "by year" in request.message.lower() and "Month" in df.columns:
-            x_column = "Month"
-            
-        if "total active subscriptions" in request.message.lower() and "Total Active Subscriptions" in df.columns:
-            y_column = "Total Active Subscriptions"
-            
-        if x_column not in df.columns or y_column not in df.columns:
-            raise HTTPException(status_code=400, detail="Chart columns not found")
 
-        if chart_config["chart_type"] == "pie":
-            if "month" in x_column.lower() or "date" in x_column.lower() or x_column.lower() == "month":
-                dates = pd.to_datetime(df[x_column], format="%b-%y", errors="coerce")
-                                
+        chart_type = chart_config.get("chart_type", "bar")
+        x_column = chart_config.get("x_column")
+        y_column = chart_config.get("y_column")
+        title = chart_config.get("title", "Dataset Chart")
 
-                chart_df = pd.DataFrame({
-                    "Year": dates.dt.year,
-                    "Value": pd.to_numeric(df[y_column], errors="coerce")
-                }).dropna()
+        if chart_type not in ["pie", "bar", "line"]:
+            raise HTTPException(status_code=400, detail="Unsupported chart type")
 
-                chart_df = chart_df.groupby("Year")["Value"].sum().reset_index()
+        if "by year" in user_message:
+            date_columns = [
+                column for column in columns
+                if "month" in column.lower() or "date" in column.lower()
+            ]
 
-                labels = chart_df["Year"].astype(int).astype(str).tolist()
-                values = chart_df["Value"].tolist()
+            if date_columns:
+                x_column = date_columns[0]
 
-            else:
-                chart_df = pd.DataFrame({
-                    "Category": df[x_column],
-                    "Value": pd.to_numeric(df[y_column], errors="coerce")
-                }).dropna()
+        if x_column not in columns or y_column not in columns:
+            raise HTTPException(
+                status_code=400,
+                detail="The selected chart columns were not found in the dataset"
+            )
 
-                chart_df = chart_df.groupby("Category")["Value"].sum().reset_index()
+        group_by_year = (
+            chart_type == "pie"
+            and (
+                "by year" in user_message
+                or "month" in x_column.lower()
+                or "date" in x_column.lower()
+            )
+        )
 
-                labels = chart_df["Category"].astype(str).tolist()
-                values = chart_df["Value"].tolist()
+        totals = {}
+        maximum_labels = 500
 
+        # Support both old database datasets and new Storage uploads
+        if dataset.get("storage_path"):
+            batches = iter_stored_batches(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"],
+                dataset["file_type"]
+            )
         else:
-            labels = df[x_column].fillna("").astype(str).tolist()
-            values = pd.to_numeric(df[y_column], errors="coerce").astype(object).where(
-                pd.notna(pd.to_numeric(df[y_column], errors="coerce")), None
-            ).tolist()
+            old_df = pd.DataFrame(dataset.get("data", []))
+
+            def old_batches():
+                for start in range(0, len(old_df), 5000):
+                    yield old_df.iloc[start:start + 5000]
+
+            batches = old_batches()
+
+        # Process all rows in batches and aggregate chart values
+        for batch in batches:
+            if x_column not in batch.columns or y_column not in batch.columns:
+                continue
+
+            numeric_values = pd.to_numeric(
+                batch[y_column],
+                errors="coerce"
+            )
+
+            if group_by_year:
+                dates = pd.to_datetime(
+                    batch[x_column],
+                    errors="coerce",
+                    format="mixed"
+                )
+
+                labels_for_batch = dates.dt.year.astype("Int64").astype("string")
+            else:
+                labels_for_batch = batch[x_column].astype("string")
+
+            for label, value in zip(labels_for_batch, numeric_values):
+                if pd.isna(label) or pd.isna(value):
+                    continue
+
+                label = str(label).strip()
+
+                if not label:
+                    continue
+
+                if label not in totals and len(totals) >= maximum_labels:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "This chart has more than 500 distinct categories. "
+                            "Please choose a date, year, or a column with fewer categories."
+                        )
+                    )
+
+                totals[label] = totals.get(label, 0) + float(value)
+
+        if not totals:
+            raise HTTPException(
+                status_code=400,
+                detail="No valid numeric data was found for these chart columns"
+            )
+
+        labels = list(totals.keys())
+        values = [round(value, 2) for value in totals.values()]
 
         return {
-            "chart_type": chart_config["chart_type"],
-            "title": chart_config["title"],
+            "chart_type": chart_type,
+            "title": title,
             "labels": labels,
             "values": values
         }
-            
 
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
+
 @app.get("/cleaning-report/{dataset_id}")
 def cleaning_report(dataset_id: str):
+    import sqlite3
+    import hashlib
+    temporary_db = None
+    connection = None
+
     try:
         supabase = get_supabase()
 
@@ -383,66 +906,128 @@ def cleaning_report(dataset_id: str):
         )
 
         if not response.data:
-            raise HTTPException(
-                status_code=404,
-                detail="Dataset not found"
-            )
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
-        df = pd.DataFrame(dataset["data"])
+        columns = dataset.get("columns", [])
 
-        missing_values = {
-            column: int(df[column].isna().sum())
-            for column in df.columns
-        }
-
-        blank_cells = {
-            column: int(
-                df[column].astype("string").str.strip().eq("").sum()
+        if dataset.get("storage_path"):
+            batches = iter_stored_batches(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"],
+                dataset["file_type"]
             )
-            for column in df.columns
-        }
+        else:
+            old_df = pd.DataFrame(dataset.get("data", []))
 
-        duplicate_rows = int(df.duplicated().sum())
+            def old_batches():
+                for start in range(0, len(old_df), 5000):
+                    yield old_df.iloc[start:start + 5000]
 
-        mixed_type_columns = {}
+            batches = old_batches()
 
-        for column in df.columns:
-            types = (
-                df[column]
-                .dropna()
-                .map(lambda value: type(value).__name__)
-                .unique()
-                .tolist()
-            )
-
-            if len(types) > 1:
-                mixed_type_columns[column] = types
-
+        missing_values = {column: 0 for column in columns}
+        blank_cells = {column: 0 for column in columns}
+        mixed_types = {column: set() for column in columns}
         date_issues = {}
 
-        for column in df.columns:
-            if "date" in column.lower() or "month" in column.lower():
-                values = df[column].dropna().astype(str).str.strip()
-                values = values[values != ""]
+        row_count = 0
+        duplicate_rows = 0
 
-                if len(values) > 0:
-                    parsed = pd.to_datetime(
-                        values,
-                        errors="coerce",
-                        format="mixed"
-                    )
+        temporary_db = tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".sqlite"
+        )
+        temporary_db.close()
 
-                    invalid_count = int(parsed.isna().sum())
+        connection = sqlite3.connect(temporary_db.name)
+        connection.execute(
+            "CREATE TABLE seen_rows (row_hash TEXT PRIMARY KEY)"
+        )
 
-                    if invalid_count > 0:
-                        date_issues[column] = invalid_count
+        for batch in batches:
+            if batch.empty:
+                continue
+
+            row_count += len(batch)
+
+            for column in batch.columns:
+                if column not in missing_values:
+                    missing_values[column] = 0
+                    blank_cells[column] = 0
+                    mixed_types[column] = set()
+
+                missing_values[column] += int(batch[column].isna().sum())
+
+                blank_cells[column] += int(
+                    batch[column]
+                    .astype("string")
+                    .str.strip()
+                    .eq("")
+                    .sum()
+                )
+
+                types_found = (
+                    batch[column]
+                    .dropna()
+                    .map(lambda value: type(value).__name__)
+                    .unique()
+                    .tolist()
+                )
+
+                mixed_types[column].update(types_found)
+
+                if "date" in column.lower() or "month" in column.lower():
+                    values = batch[column].dropna().astype(str).str.strip()
+                    values = values[values != ""]
+
+                    if not values.empty:
+                        parsed = pd.to_datetime(
+                            values,
+                            errors="coerce",
+                            format="mixed"
+                        )
+
+                        invalid_count = int(parsed.isna().sum())
+
+                        if invalid_count:
+                            date_issues[column] = (
+                                date_issues.get(column, 0) + invalid_count
+                            )
+
+            # Count exact duplicate rows using a disk-based SQLite table
+            for row in batch.to_dict(orient="records"):
+                row_text = json.dumps(
+                    row,
+                    sort_keys=True,
+                    default=str
+                )
+                row_hash = hashlib.sha256(
+                    row_text.encode("utf-8")
+                ).hexdigest()
+
+                cursor = connection.execute(
+                    "INSERT OR IGNORE INTO seen_rows (row_hash) VALUES (?)",
+                    (row_hash,)
+                )
+
+                if cursor.rowcount == 0:
+                    duplicate_rows += 1
+
+        connection.commit()
+
+        mixed_type_columns = {
+            column: sorted(list(types))
+            for column, types in mixed_types.items()
+            if len(types) > 1
+        }
 
         return {
             "message": "Dataset inspection completed",
             "dataset_name": dataset["name"],
-            "row_count": len(df),
-            "column_count": len(df.columns),
+            "row_count": row_count,
+            "column_count": len(columns),
             "missing_values": missing_values,
             "blank_cells": blank_cells,
             "duplicate_rows": duplicate_rows,
@@ -455,9 +1040,29 @@ def cleaning_report(dataset_id: str):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        if connection is not None:
+            connection.close()
+
+        if temporary_db is not None and os.path.exists(temporary_db.name):
+            os.remove(temporary_db.name)
+
+
+
+
 @app.post("/clean-dataset")
 def clean_dataset(request: CleaningRequest):
+    temporary_path = None
+    duplicate_db = None
+    connection = None
+    temporary_file = None
+
     try:
+        import csv
+        import hashlib
+        import sqlite3
+
         supabase = get_supabase()
 
         response = (
@@ -469,77 +1074,158 @@ def clean_dataset(request: CleaningRequest):
         )
 
         if not response.data:
-            raise HTTPException(
-                status_code=404,
-                detail="Dataset not found"
-            )
+            raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
-        df = pd.DataFrame(dataset["data"])
-
-        original_rows = len(df)
-
-        # Treat blank cells as missing values
-        df = df.replace(r"^\s*$", pd.NA, regex=True)
-
-        missing_before = int(df.isna().sum().sum())
-        duplicates_found = int(df.duplicated().sum())
-
-        # Remove duplicate rows
-        if request.remove_duplicates:
-            df = df.drop_duplicates()
-
-        duplicates_removed = (
-            duplicates_found if request.remove_duplicates else 0
-        )
-
-        # Handle missing values
         strategy = request.missing_strategy.lower()
 
-        if strategy == "drop":
-            df = df.dropna()
-
-        elif strategy in ["mean", "median", "mode"]:
-            for column in df.columns:
-                if strategy == "mean" and pd.api.types.is_numeric_dtype(df[column]):
-                    fill_value = df[column].mean()
-
-                elif strategy == "median" and pd.api.types.is_numeric_dtype(df[column]):
-                    fill_value = df[column].median()
-
-                else:
-                    modes = df[column].mode()
-                    fill_value = modes.iloc[0] if not modes.empty else None
-
-                if fill_value is not None and pd.notna(fill_value):
-                    df[column] = df[column].fillna(fill_value)
-
-        elif strategy != "none":
+        if strategy not in ["none", "drop"]:
             raise HTTPException(
                 status_code=400,
-                detail="Choose none, drop, mean, median or mode"
+                detail="Mean, median and mode will be enabled in the next update."
             )
 
-        # Prepare cleaned data
-        cleaned_records = json.loads(
-            df.to_json(orient="records", date_format="iso")
+        if dataset.get("storage_path"):
+            batches = iter_stored_batches(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"],
+                dataset["file_type"]
+            )
+        else:
+            old_df = pd.DataFrame(dataset.get("data", []))
+
+            def old_batches():
+                for start in range(0, len(old_df), 5000):
+                    yield old_df.iloc[start:start + 5000]
+
+            batches = old_batches()
+
+        duplicate_db = tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".sqlite"
+        )
+        duplicate_db.close()
+
+        connection = sqlite3.connect(duplicate_db.name)
+        connection.execute(
+            "CREATE TABLE seen_rows (row_hash TEXT PRIMARY KEY)"
         )
 
-        cleaned_name = "Cleaned_" + dataset["name"]
+        temporary_file = tempfile.NamedTemporaryFile(
+            mode="w",
+            delete=False,
+            suffix=".csv",
+            newline="",
+            encoding="utf-8-sig"
+        )
+        temporary_path = temporary_file.name
 
-        # Save cleaned dataset separately
+        writer = None
+        columns = dataset.get("columns", [])
+        original_rows = 0
+        cleaned_rows = 0
+        duplicates_found = 0
+        missing_before = 0
+        missing_after = 0
+
+        for batch in batches:
+            if batch.empty:
+                continue
+
+            original_rows += len(batch)
+
+            batch = batch.replace(r"^\s*$", pd.NA, regex=True)
+            missing_before += int(batch.isna().sum().sum())
+
+            if writer is None:
+                columns = list(batch.columns)
+                writer = csv.DictWriter(
+                    temporary_file,
+                    fieldnames=columns,
+                    extrasaction="ignore"
+                )
+                writer.writeheader()
+
+            for row in batch.to_dict(orient="records"):
+                row_text = json.dumps(
+                    row,
+                    sort_keys=True,
+                    default=str
+                )
+
+                row_hash = hashlib.sha256(
+                    row_text.encode("utf-8")
+                ).hexdigest()
+
+                if request.remove_duplicates:
+                    cursor = connection.execute(
+                        "INSERT OR IGNORE INTO seen_rows (row_hash) VALUES (?)",
+                        (row_hash,)
+                    )
+
+                    if cursor.rowcount == 0:
+                        duplicates_found += 1
+                        continue
+
+                if strategy == "drop" and any(
+                    pd.isna(value) for value in row.values()
+                ):
+                    continue
+
+                missing_after += sum(
+                    1 for value in row.values() if pd.isna(value)
+                )
+
+                writer.writerow({
+                    key: "" if pd.isna(value) else value
+                    for key, value in row.items()
+                })
+
+                cleaned_rows += 1
+
+        temporary_file.close()
+        temporary_file = None
+
+        connection.commit()
+        connection.close()
+        connection = None
+
+        if writer is None:
+            raise HTTPException(
+                status_code=400,
+                detail="The dataset contains no rows to clean"
+            )
+
+        cleaned_name = (
+            "Cleaned_" + dataset["name"].rsplit(".", 1)[0] + ".csv"
+        )
+        storage_path = f"cleaned/{uuid.uuid4()}_{cleaned_name}"
+
+        with open(temporary_path, "rb") as file:
+            supabase.storage.from_("datasets").upload(
+                storage_path,
+                file,
+                file_options={
+                    "content-type": "text/csv",
+                    "upsert": "false"
+                }
+            )
+
         saved = supabase.table("datasets").insert({
             "name": cleaned_name,
-            "file_type": dataset["file_type"],
-            "columns": list(df.columns),
-            "row_count": len(df),
-            "data": cleaned_records
+            "file_type": "csv",
+            "columns": columns,
+            "row_count": cleaned_rows,
+            "data": [],
+            "storage_path": storage_path,
+            "sheet_names": []
         }).execute()
 
         if not saved.data:
             raise HTTPException(
                 status_code=500,
-                detail="Could not save cleaned dataset"
+                detail="Cleaned file uploaded but dataset registration failed"
             )
 
         return {
@@ -547,11 +1233,11 @@ def clean_dataset(request: CleaningRequest):
             "original_dataset_id": request.dataset_id,
             "cleaned_dataset_id": saved.data[0]["id"],
             "original_rows": original_rows,
-            "cleaned_rows": len(df),
+            "cleaned_rows": cleaned_rows,
             "duplicates_found": duplicates_found,
-            "duplicates_removed": duplicates_removed,
+            "duplicates_removed": duplicates_found,
             "missing_cells_before": missing_before,
-            "missing_cells_after": int(df.isna().sum().sum()),
+            "missing_cells_after": missing_after,
             "cleaned_dataset_name": cleaned_name
         }
 
@@ -560,6 +1246,19 @@ def clean_dataset(request: CleaningRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        if temporary_file is not None:
+            temporary_file.close()
+
+        if connection is not None:
+            connection.close()
+
+        if duplicate_db is not None and os.path.exists(duplicate_db.name):
+            os.remove(duplicate_db.name)
+
+        if temporary_path and os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 @app.get("/download-cleaned/{dataset_id}")
 def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
@@ -717,6 +1416,12 @@ def chat_page():
 <input type="file" id="file" accept=".csv,.xlsx">
 <input type="hidden" id="dataset">
 <button onclick="uploadFile()">Upload Dataset</button>
+
+<div id="upload-status" style="margin: 10px 0;">
+    <progress id="upload-progress" value="0" max="100" style="width: 100%; display: none;"></progress>
+    <p id="upload-progress-text"></p>
+</div>
+
 <hr>
 <h3>Dataset Cleaning</h3>
 
@@ -744,6 +1449,7 @@ def chat_page():
             <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
             <button onclick="sendMessage()">Send Message</button>
         </div>
+<script src="https://cdn.jsdelivr.net/npm/tus-js-client@4/dist/tus.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
         <script>
         let history = [];
@@ -751,44 +1457,107 @@ def chat_page():
          async function uploadFile() {
     const fileInput = document.getElementById("file");
     const datasetInput = document.getElementById("dataset");
+    const progress = document.getElementById("upload-progress");
+    const progressText = document.getElementById("upload-progress-text");
 
     if (!fileInput.files.length) {
         alert("Please select an Excel or CSV file.");
         return;
     }
 
-    const formData = new FormData();
-    formData.append("file", fileInput.files[0]);
+    const file = fileInput.files[0];
+    const extension = file.name.split(".").pop().toLowerCase();
+
+    if (!["csv", "xlsx"].includes(extension)) {
+        alert("Please select a CSV or XLSX file.");
+        return;
+    }
+
+    progress.style.display = "block";
+    progress.value = 0;
+    progressText.textContent = "Preparing upload...";
 
     try {
-        const response = await fetch("/upload", {
-            method: "POST",
-            body: formData
-        });
+        const prepareResponse = await fetch(
+            `/prepare-upload?filename=${encodeURIComponent(file.name)}&extension=${extension}`,
+            { method: "POST" }
+        );
 
-        const responseText = await response.text();
-let result;
+        const uploadDetails = await prepareResponse.json();
 
-try {
-    result = JSON.parse(responseText);
-} catch {
-    throw new Error(
-        `Server returned an invalid response. HTTP status: ${response.status}. Details: ${responseText.slice(0, 200)}`
-    );
-}
-
-        if (!response.ok) {
-            throw new Error(result.detail || "Upload failed");
+        if (!prepareResponse.ok) {
+            throw new Error(uploadDetails.detail || "Could not prepare upload");
         }
 
-        datasetInput.value = result.dataset.id;
-        history = [];
-document.getElementById("chat").textContent = "New dataset uploaded. Ask your first question.";
-        alert("Dataset uploaded successfully. You can now ask questions.");
+        const upload = new tus.Upload(file, {
+            endpoint: uploadDetails.upload_endpoint,
+            chunkSize: 6 * 1024 * 1024,
+            retryDelays: [0, 3000, 5000, 10000, 20000],
+            headers: {
+                "apikey": uploadDetails.publishable_key,
+                "x-signature": uploadDetails.token
+            },
+            metadata: {
+                bucketName: "datasets",
+                objectName: uploadDetails.path,
+                contentType: file.type || "application/octet-stream"
+            },
+            onError: function(error) {
+                progressText.textContent = "Upload failed.";
+                alert("Upload error: " + error.message);
+            },
+            onProgress: function(bytesUploaded, bytesTotal) {
+                const percentage = Math.round(
+                    (bytesUploaded / bytesTotal) * 100
+                );
+
+                progress.value = percentage;
+                progressText.textContent = `Uploading: ${percentage}%`;
+            },
+            onSuccess: async function() {
+                progressText.textContent = "Upload complete. Registering dataset...";
+
+                try {
+                    const completeResponse = await fetch("/complete-upload", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+                        body: JSON.stringify({
+                            path: uploadDetails.path,
+                            filename: file.name,
+                            extension: extension
+                        })
+                    });
+
+                    const result = await completeResponse.json();
+
+                    if (!completeResponse.ok) {
+                        throw new Error(result.detail || "Dataset registration failed");
+                    }
+
+                    datasetInput.value = result.dataset.id;
+                    history = [];
+
+                    document.getElementById("chat").textContent =
+                        "File uploaded and registered. Ask your first question.";
+
+                    progressText.textContent = "Upload successful. 100%";
+                    alert("File uploaded successfully.");
+                } catch (error) {
+                    progressText.textContent = "Registration failed.";
+                    alert("Registration error: " + error.message);
+                }
+            }
+        });
+
+        upload.start();
+
     } catch (error) {
+        progressText.textContent = "Upload failed.";
         alert("Upload error: " + error.message);
     }
-}   
+}
             
       async function sendMessage() {
                 const dataset_id = document.getElementById("dataset").value.trim();
