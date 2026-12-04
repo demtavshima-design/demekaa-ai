@@ -278,13 +278,15 @@ def prepare_upload(filename: str, extension: str):
             .from_("datasets")
             .create_signed_upload_url(storage_path)
         )
+        print("SIGNED UPLOAD RESPONSE KEYS:", list(signed_upload.keys()))
+        print("SIGNED UPLOAD TOKEN PRESENT:", bool(signed_upload.get("token")))
 
         project_url = os.getenv("SUPABASE_URL").rstrip("/")
         project_ref = project_url.replace("https://", "").split(".")[0]
 
         return {
             "path": storage_path,
-            "token": signed_upload["token"],
+            "token": signed_upload.get("token"),
             "upload_endpoint": (
                 f"https://{project_ref}.storage.supabase.co/storage/v1/upload/resumable"
             ),
