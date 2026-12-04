@@ -55,6 +55,7 @@ def database_check():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+
 @app.post("/upload")
 async def upload_dataset(file: UploadFile = File(...)):
     filename = file.filename or "uploaded_file"
@@ -67,12 +68,17 @@ async def upload_dataset(file: UploadFile = File(...)):
         )
 
     try:
-       file.file.seek(0)
+        file.file.seek(0)
 
-if extension == "csv":
-    df = pd.read_csv(file.file)
-else:
-    df = pd.read_excel(file.file, header=3, engine="openpyxl")
+        if extension == "csv":
+            df = pd.read_csv(file.file)
+        else:
+            df = pd.read_excel(
+                file.file,
+                header=3,
+                engine="openpyxl"
+            )
+
         df = df.dropna(how="all")
 
         if "Month" in df.columns:
@@ -83,7 +89,11 @@ else:
                 "Peak in series",
                 "Trough in series"
             ]
-            df = df[~df["Month"].astype(str).str.strip().isin(summary_labels)]
+
+            df = df[
+                ~df["Month"].astype(str).str.strip().isin(summary_labels)
+            ]
+
         records = json.loads(
             df.to_json(orient="records", date_format="iso")
         )
@@ -103,8 +113,12 @@ else:
             "dataset": result.data[0]
         }
 
+    except HTTPException:
+        raise
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/analyze/{dataset_id}")
 def analyze_dataset(dataset_id: str):
@@ -752,7 +766,16 @@ def chat_page():
             body: formData
         });
 
-        const result = await response.json();
+        const responseText = await response.text();
+let result;
+
+try {
+    result = JSON.parse(responseText);
+} catch {
+    throw new Error(
+        `Server returned an invalid response. HTTP status: ${response.status}. Details: ${responseText.slice(0, 200)}`
+    );
+}
 
         if (!response.ok) {
             throw new Error(result.detail || "Upload failed");
