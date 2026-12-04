@@ -284,7 +284,7 @@ def prepare_upload(filename: str, extension: str):
 
         return {
             "path": storage_path,
-            "token": signed_upload.token,
+            "token": signed_upload["token"],
             "upload_endpoint": (
                 f"https://{project_ref}.storage.supabase.co/storage/v1/upload/resumable"
             ),
