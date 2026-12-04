@@ -3,6 +3,7 @@ import io
 import json
 import uuid
 import tempfile
+import gzip
 from urllib.request import urlopen
 import pandas as pd
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
@@ -138,6 +139,7 @@ def inspect_stored_file(supabase, storage_path, filename, extension):
             os.remove(temporary_path)
 
 
+
 def iter_stored_batches(supabase, storage_path, filename, extension, batch_size=5000):
     temporary_path = download_storage_file(
         supabase,
@@ -146,11 +148,14 @@ def iter_stored_batches(supabase, storage_path, filename, extension, batch_size=
     )
 
     try:
-        if extension == "csv":
+        if extension in ["csv", "csv.gz"]:
+            compression = "gzip" if filename.lower().endswith(".gz") else None
+
             for batch in pd.read_csv(
                 temporary_path,
                 chunksize=batch_size,
-                low_memory=False
+                low_memory=False,
+                compression=compression
             ):
                 yield batch
 
@@ -165,7 +170,6 @@ def iter_stored_batches(supabase, storage_path, filename, extension, batch_size=
                 for sheet_name in workbook.sheetnames:
                     sheet = workbook[sheet_name]
                     rows = sheet.iter_rows(values_only=True)
-
                     headers = next(rows, None)
 
                     if not headers:
@@ -1053,6 +1057,7 @@ def cleaning_report(dataset_id: str):
 
 
 
+
 @app.post("/clean-dataset")
 def clean_dataset(request: CleaningRequest):
     temporary_path = None
@@ -1084,7 +1089,7 @@ def clean_dataset(request: CleaningRequest):
         if strategy not in ["none", "drop"]:
             raise HTTPException(
                 status_code=400,
-                detail="Mean, median and mode will be enabled in the next update."
+                detail="Mean, median and mode are not enabled yet."
             )
 
         if dataset.get("storage_path"):
@@ -1110,21 +1115,24 @@ def clean_dataset(request: CleaningRequest):
         duplicate_db.close()
 
         connection = sqlite3.connect(duplicate_db.name)
+
         connection.execute(
             "CREATE TABLE seen_rows (row_hash TEXT PRIMARY KEY)"
         )
 
-        temporary_file = tempfile.NamedTemporaryFile(
-            mode="w",
-            delete=False,
-            suffix=".csv",
+        temporary_path = tempfile.mktemp(suffix=".csv.gz")
+
+        temporary_file = gzip.open(
+            temporary_path,
+            mode="wt",
+            encoding="utf-8-sig",
             newline="",
-            encoding="utf-8-sig"
+            compresslevel=6
         )
-        temporary_path = temporary_file.name
 
         writer = None
         columns = dataset.get("columns", [])
+
         original_rows = 0
         cleaned_rows = 0
         duplicates_found = 0
@@ -1138,18 +1146,22 @@ def clean_dataset(request: CleaningRequest):
             original_rows += len(batch)
 
             batch = batch.replace(r"^\s*$", pd.NA, regex=True)
+
             missing_before += int(batch.isna().sum().sum())
 
             if writer is None:
                 columns = list(batch.columns)
+
                 writer = csv.DictWriter(
                     temporary_file,
                     fieldnames=columns,
                     extrasaction="ignore"
                 )
+
                 writer.writeheader()
 
             for row in batch.to_dict(orient="records"):
+
                 row_text = json.dumps(
                     row,
                     sort_keys=True,
@@ -1199,9 +1211,25 @@ def clean_dataset(request: CleaningRequest):
                 detail="The dataset contains no rows to clean"
             )
 
+        compressed_size = os.path.getsize(temporary_path)
+        maximum_size = 50 * 1024 * 1024
+
+        if compressed_size > maximum_size:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "The cleaned file is still larger than Supabase's "
+                    "50 MB limit, even after compression. "
+                    "We will need to split it into smaller files."
+                )
+            )
+
         cleaned_name = (
-            "Cleaned_" + dataset["name"].rsplit(".", 1)[0] + ".csv"
+            "Cleaned_"
+            + dataset["name"].rsplit(".", 1)[0]
+            + ".csv.gz"
         )
+
         storage_path = f"cleaned/{uuid.uuid4()}_{cleaned_name}"
 
         with open(temporary_path, "rb") as file:
@@ -1209,14 +1237,14 @@ def clean_dataset(request: CleaningRequest):
                 storage_path,
                 file,
                 file_options={
-                    "content-type": "text/csv",
+                    "content-type": "application/gzip",
                     "upsert": "false"
                 }
             )
 
         saved = supabase.table("datasets").insert({
             "name": cleaned_name,
-            "file_type": "csv",
+            "file_type": "csv.gz",
             "columns": columns,
             "row_count": cleaned_rows,
             "data": [],
@@ -1231,7 +1259,7 @@ def clean_dataset(request: CleaningRequest):
             )
 
         return {
-            "message": "Dataset cleaned and saved successfully",
+            "message": "Dataset cleaned and compressed successfully",
             "original_dataset_id": request.dataset_id,
             "cleaned_dataset_id": saved.data[0]["id"],
             "original_rows": original_rows,
@@ -1240,6 +1268,7 @@ def clean_dataset(request: CleaningRequest):
             "duplicates_removed": duplicates_found,
             "missing_cells_before": missing_before,
             "missing_cells_after": missing_after,
+            "compressed_size_mb": round(compressed_size / (1024 * 1024), 2),
             "cleaned_dataset_name": cleaned_name
         }
 
@@ -1262,9 +1291,31 @@ def clean_dataset(request: CleaningRequest):
         if temporary_path and os.path.exists(temporary_path):
             os.remove(temporary_path)
 
+
+
 @app.get("/download-cleaned/{dataset_id}")
 def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
+    import csv
+    import shutil
+    from openpyxl import Workbook
+    from starlette.background import BackgroundTask
+    from fastapi.responses import FileResponse
+
+    source_path = None
+    output_path = None
+
+    def cleanup_files():
+        for path in [source_path, output_path]:
+            if path and os.path.exists(path):
+                os.remove(path)
+
     try:
+        if file_format not in ["csv", "xlsx"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Choose csv or xlsx"
+            )
+
         supabase = get_supabase()
 
         response = (
@@ -1279,85 +1330,271 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
             raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
-        df = pd.DataFrame(dataset["data"])
+        dataset_name = dataset["name"]
 
-        if file_format == "csv":
-            content = df.to_csv(index=False)
-            media_type = "text/csv"
-            filename = dataset["name"].rsplit(".", 1)[0] + ".csv"
+if dataset_name.lower().endswith(".csv.gz"):
+    original_name = dataset_name[:-7]
+else:
+    original_name = os.path.splitext(dataset_name)[0]
 
-        elif file_format == "xlsx":
-            output = io.BytesIO()
-
-            with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False, sheet_name="Cleaned Data")
-
-                if not df.empty:
-                    data_sheet = writer.sheets["Cleaned Data"]
-                    chart_sheet = writer.book.create_sheet("Visualisations")
-
-                    numeric_columns = df.select_dtypes(include="number").columns.tolist()
-
-                    if numeric_columns:
-                        numeric_column = numeric_columns[0]
-                        numeric_index = df.columns.get_loc(numeric_column) + 1
-
-                        data = Reference(
-                            data_sheet,
-                            min_col=numeric_index,
-                            min_row=1,
-                            max_row=len(df) + 1
-                        )
-
-                        categories = Reference(
-                            data_sheet,
-                            min_col=1,
-                            min_row=2,
-                            max_row=len(df) + 1
-                        )
-
-                        bar_chart = BarChart()
-                        bar_chart.title = f"{numeric_column} - Bar Chart"
-                        bar_chart.add_data(data, titles_from_data=True)
-                        bar_chart.set_categories(categories)
-                        chart_sheet.add_chart(bar_chart, "A1")
-
-                        line_chart = LineChart()
-                        line_chart.title = f"{numeric_column} - Trend"
-                        line_chart.add_data(data, titles_from_data=True)
-                        line_chart.set_categories(categories)
-                        chart_sheet.add_chart(line_chart, "J1")
-
-                        pie_chart = PieChart()
-                        pie_chart.title = f"{numeric_column} - Pie Chart"
-                        pie_chart.add_data(data, titles_from_data=True)
-                        pie_chart.set_categories(categories)
-                        chart_sheet.add_chart(pie_chart, "A20")
-
-            content = output.getvalue()
-            media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            filename = dataset["name"].rsplit(".", 1)[0] + ".xlsx"
-
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Choose csv or xlsx"
+        # Download the stored file to temporary disk storage
+        if dataset.get("storage_path"):
+            source_path = download_storage_file(
+                supabase,
+                dataset["storage_path"],
+                dataset["name"]
             )
 
-        from fastapi.responses import Response
+        # Prepare a normal CSV file for download
+        if file_format == "csv":
+            output_file = tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=".csv"
+            )
+            output_file.close()
+            output_path = output_file.name
 
-        return Response(
-            content=content,
-            media_type=media_type,
-            headers={
-                "Content-Disposition": f'attachment; filename="{filename}"'
-            }
+            if source_path:
+                if dataset["name"].lower().endswith(".gz"):
+                    with gzip.open(source_path, "rb") as compressed:
+                        with open(output_path, "wb") as output:
+                            shutil.copyfileobj(compressed, output)
+                else:
+                    shutil.copyfile(source_path, output_path)
+            else:
+                with open(
+                    output_path,
+                    "w",
+                    newline="",
+                    encoding="utf-8-sig"
+                ) as output:
+                    rows = dataset.get("data", [])
+                    if rows:
+                        writer = csv.DictWriter(
+                            output,
+                            fieldnames=dataset.get("columns", [])
+                        )
+                        writer.writeheader()
+                        writer.writerows(rows)
+
+            return FileResponse(
+                output_path,
+                media_type="text/csv",
+                filename=f"{original_name}.csv",
+                background=BackgroundTask(cleanup_files)
+            )
+
+        # Create an Excel workbook using low-memory write-only mode
+        workbook = Workbook(write_only=True)
+
+        data_sheet = workbook.create_sheet("Cleaned Data")
+        chart_sheet = workbook.create_sheet("Visualisations")
+
+        columns = dataset.get("columns", [])
+
+        if source_path and dataset["name"].lower().endswith(".gz"):
+            input_file = gzip.open(
+                source_path,
+                "rt",
+                encoding="utf-8-sig",
+                newline=""
+            )
+        elif source_path:
+            input_file = open(
+                source_path,
+                "r",
+                encoding="utf-8-sig",
+                newline=""
+            )
+        else:
+            input_file = None
+
+        category_totals = {}
+        numeric_column = None
+        rows_written = 0
+        maximum_categories = 100
+
+        def excel_value(value):
+            if value is None or value == "":
+                return None
+
+            try:
+                number = float(str(value).replace(",", ""))
+
+                if number.is_integer():
+                    return int(number)
+
+                return number
+            except (ValueError, TypeError):
+                return value
+
+        try:
+            if input_file:
+                reader = csv.DictReader(input_file)
+                columns = reader.fieldnames or columns
+
+                data_sheet.append(columns)
+
+                for row in reader:
+                    values = [
+                        excel_value(row.get(column))
+                        for column in columns
+                    ]
+
+                    data_sheet.append(values)
+                    rows_written += 1
+
+                    if len(columns) >= 2:
+                        category = str(row.get(columns[0], "")).strip()
+                        if not category:
+                            continue
+
+                        # Find the first numeric column
+                        if numeric_column is None:
+                            for column in columns[1:]:
+                                try:
+                                    float(
+                                        str(row.get(column, "")).replace(",", "")
+                                    )
+                                    numeric_column = column
+                                    break
+                                except (ValueError, TypeError):
+                                    continue
+
+                        if numeric_column:
+                            try:
+                                number = float(
+                                    str(row.get(numeric_column, "")).replace(",", "")
+                                )
+
+                                if category in category_totals:
+                                    category_totals[category] += number
+                                elif len(category_totals) < maximum_categories:
+                                    category_totals[category] = number
+                                else:
+                                    category_totals["Other"] = (
+                                        category_totals.get("Other", 0) + number
+                                    )
+                            except (ValueError, TypeError):
+                                pass
+
+            else:
+                data_sheet.append(columns)
+
+                rows = dataset.get("data", [])
+
+                for row in rows:
+                    values = [
+                        excel_value(row.get(column))
+                        for column in columns
+                    ]
+                    data_sheet.append(values)
+                    rows_written += 1
+
+                    if len(columns) >= 2:
+                        category = str(row.get(columns[0], "")).strip()
+
+                        if not category:
+                            continue
+
+                        if numeric_column is None:
+                            for column in columns[1:]:
+                                try:
+                                    float(
+                                        str(row.get(column, "")).replace(",", "")
+                                    )
+                                    numeric_column = column
+                                    break
+                                except (ValueError, TypeError):
+                                    continue
+
+                        if numeric_column:
+                            try:
+                                number = float(
+                                    str(row.get(numeric_column, "")).replace(",", "")
+                                )
+
+                                if category in category_totals:
+                                    category_totals[category] += number
+                                elif len(category_totals) < maximum_categories:
+                                    category_totals[category] = number
+                                else:
+                                    category_totals["Other"] = (
+                                        category_totals.get("Other", 0) + number
+                                    )
+                            except (ValueError, TypeError):
+                                pass
+
+        finally:
+            if input_file:
+                input_file.close()
+
+        # Add chart summary data
+        chart_sheet.append(["Category", numeric_column or "Value"])
+
+        for category, total in category_totals.items():
+            chart_sheet.append([category, total])
+
+        if category_totals:
+            data = Reference(
+                chart_sheet,
+                min_col=2,
+                min_row=1,
+                max_row=len(category_totals) + 1
+            )
+
+            categories = Reference(
+                chart_sheet,
+                min_col=1,
+                min_row=2,
+                max_row=len(category_totals) + 1
+            )
+
+            bar_chart = BarChart()
+            bar_chart.title = f"{numeric_column} by Category"
+            bar_chart.add_data(data, titles_from_data=True)
+            bar_chart.set_categories(categories)
+            chart_sheet.add_chart(bar_chart, "D2")
+
+            line_chart = LineChart()
+            line_chart.title = f"{numeric_column} Trend"
+            line_chart.add_data(data, titles_from_data=True)
+            line_chart.set_categories(categories)
+            chart_sheet.add_chart(line_chart, "D20")
+
+            pie_chart = PieChart()
+            pie_chart.title = f"{numeric_column} Distribution"
+            pie_chart.add_data(data, titles_from_data=True)
+            pie_chart.set_categories(categories)
+            chart_sheet.add_chart(pie_chart, "D38")
+
+        else:
+            chart_sheet.append(["No suitable numeric data was found for charts."])
+
+        output_file = tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=".xlsx"
+        )
+        output_file.close()
+        output_path = output_file.name
+
+        workbook.save(output_path)
+
+        return FileResponse(
+            output_path,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            filename=f"{original_name}.xlsx",
+            background=BackgroundTask(cleanup_files)
         )
 
     except HTTPException:
+        cleanup_files()
         raise
+
     except Exception as e:
+        cleanup_files()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/app", response_class=HTMLResponse)
 def chat_page():
@@ -1433,11 +1670,8 @@ def chat_page():
 
 <label>How should missing values be handled?</label>
 <select id="missing-strategy">
-    <option value="none">Leave them unchanged</option>
+    <option value="none">Leave missing values unchanged</option>
     <option value="drop">Remove rows with missing values</option>
-    <option value="mean">Fill with mean</option>
-    <option value="median">Fill with median</option>
-    <option value="mode">Fill with mode</option>
 </select>
 
 <button onclick="cleanDataset()">Clean Dataset</button>
