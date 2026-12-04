@@ -67,13 +67,12 @@ async def upload_dataset(file: UploadFile = File(...)):
         )
 
     try:
-        contents = await file.read()
+       file.file.seek(0)
 
-        if extension == "csv":
-            df = pd.read_csv(io.BytesIO(contents))
-        else:
-            df = pd.read_excel(io.BytesIO(contents), header=3)
-
+if extension == "csv":
+    df = pd.read_csv(file.file)
+else:
+    df = pd.read_excel(file.file, header=3, engine="openpyxl")
         df = df.dropna(how="all")
 
         if "Month" in df.columns:
