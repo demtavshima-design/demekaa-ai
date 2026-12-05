@@ -1789,113 +1789,111 @@ def chat_page():
     }
 }
             
-      async function sendMessage() {
-                const dataset_id = document.getElementById("dataset").value.trim();
-                const message = document.getElementById("message").value.trim();
-                const chat = document.getElementById("chat");
+      
+async function sendMessage() {
+    const dataset_id = document.getElementById("dataset").value.trim();
+    const message = document.getElementById("message").value.trim();
+    const chat = document.getElementById("chat");
 
-                if (!dataset_id || !message) {
-    alert("Please upload a dataset and enter your question.");
-    return;
-}
-                
+    if (!dataset_id || !message) {
+        alert("Please upload a dataset and enter your question.");
+        return;
+    }
 
-                chat.innerHTML += "\\n\\nYou: ";
-                const userText = document.createElement("span");
-                userText.textContent = message;
-                chat.appendChild(userText);
+    chat.textContent += "\n\nYou: " + message;
+    document.getElementById("message").value = "";
+    chat.textContent += "\n\nAI: Thinking...";
 
-                document.getElementById("message").value = "";
-                chat.innerHTML += "\\n\\nAI: Thinking...";
-
-                try {
-                    const response = await fetch("/chat", {
-                        method: "POST",
-                        headers: {"Content-Type": "application/json"},
-                        body: JSON.stringify({
-                            dataset_id: dataset_id,
-                            message: message,
-                            history: history
-                        })
-                    });
-
-                    const responseText = await response.text();
-let result;
-
-try {
-    result = JSON.parse(responseText);
-} catch {
-    throw new Error(
-        `Server returned an invalid response. HTTP status: ${response.status}. Details: ${responseText.slice(0, 200)}`
-    );
-}
-
-                    if (!response.ok) {
-                        throw new Error(result.detail || "Request failed");
-                    }
-
-                    
-                    history.push({ role: "user", content: message });
-history.push({ role: "assistant", content: result.answer });
-                    chat.textContent = chat.textContent.replace("AI: Thinking...", "AI: " + result.answer);
-                    if (/\\b(chart|plot|graph|visuali[sz]e)\\b/i.test(message)) {
     try {
-        const chartResponse = await fetch("/chart", {
+        const response = await fetch("/chat", {
             method: "POST",
             headers: {"Content-Type": "application/json"},
             body: JSON.stringify({
                 dataset_id: dataset_id,
-                message: message
+                message: message,
+                history: history
             })
         });
 
-        const chartData = await chartResponse.json();
+        const result = await response.json();
 
-        if (!chartResponse.ok) {
-            throw new Error(chartData.detail || "Chart generation failed");
-        }
-document.getElementById("chart").parentElement.style.display = "block";
-document.getElementById("chart").parentElement.style.width = "100%";
-        const ctx = document.getElementById("chart").getContext("2d");
-
-        if (chartInstance) {
-            chartInstance.destroy();
+        if (!response.ok) {
+            throw new Error(result.detail || "Request failed");
         }
 
-        chartInstance = new Chart(ctx, {
-            type: chartData.chart_type,
-            data: {
-                labels: chartData.labels,
-                datasets: [{
-                    label: chartData.title,
-                    data: chartData.values
-                }]
-            },
-            options: {
-    responsive: true,
-    maintainAspectRatio: false,
-    aspectRatio: chartData.chart_type === "pie" ? 1 : 2,
-    plugins: {
-        title: {
-            display: true,
-            text: chartData.title
-        },
-        legend: {
-            display: true,
-            position: "bottom"
-        }
-    }
-}
-        });
+        history.push({role: "user", content: message});
+        history.push({role: "assistant", content: result.answer});
 
-    } catch (chartError) {
-        chat.textContent += "\\n\\nChart error: " + chartError.message;
-    }
-}
-                } catch (error) {
-                    chat.textContent = chat.textContent.replace("AI: Thinking...", "AI error: " + error.message);
+        chat.textContent = chat.textContent.replace(
+            "AI: Thinking...",
+            "AI: " + result.answer
+        );
+
+        if (/\b(chart|plot|graph|visuali[sz]e)\b/i.test(message)) {
+            try {
+                const chartResponse = await fetch("/chart", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({
+                        dataset_id: dataset_id,
+                        message: message
+                    })
+                });
+
+                const chartData = await chartResponse.json();
+
+                if (!chartResponse.ok) {
+                    throw new Error(
+                        chartData.detail || "Chart generation failed"
+                    );
                 }
+
+                document.getElementById("chart-container").style.display = "block";
+
+                const ctx = document.getElementById("chart").getContext("2d");
+
+                if (chartInstance) {
+                    chartInstance.destroy();
+                }
+
+                chartInstance = new Chart(ctx, {
+                    type: chartData.chart_type,
+                    data: {
+                        labels: chartData.labels,
+                        datasets: [{
+                            label: chartData.title,
+                            data: chartData.values
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            title: {
+                                display: true,
+                                text: chartData.title
+                            },
+                            legend: {
+                                display: true,
+                                position: "bottom"
+                            }
+                        }
+                    }
+                });
+
+            } catch (chartError) {
+                chat.textContent += "\n\nChart error: " + chartError.message;
             }
+        }
+
+    } catch (error) {
+        chat.textContent = chat.textContent.replace(
+            "AI: Thinking...",
+            "AI error: " + error.message
+        );
+    }
+}
+
 async function inspectDataset() {
     const datasetId = document.getElementById("dataset").value;
     const reportDiv = document.getElementById("cleaning-report");
@@ -1961,7 +1959,9 @@ async function cleanDataset() {
         if (!response.ok) {
             throw new Error(result.detail || "Cleaning failed");
         }
-
+// Switch to the cleaned dataset for future questions and charts
+document.getElementById("dataset").value = result.cleaned_dataset_id;
+history = [];
         resultDiv.innerHTML = `
             <h4>Cleaning Completed</h4>
             <p>Original rows: ${result.original_rows}</p>
