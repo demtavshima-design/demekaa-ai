@@ -1737,13 +1737,16 @@ def chat_page():
                 alert("Upload error: " + error.message);
             },
             onProgress: function(bytesUploaded, bytesTotal) {
-                const percentage = Math.round(
-                    (bytesUploaded / bytesTotal) * 100
-                );
+    const percentage = bytesTotal > 0
+        ? Math.round((bytesUploaded / bytesTotal) * 100)
+        : 0;
 
-                progress.value = percentage;
-                progressText.textContent = `Uploading: ${percentage}%`;
-            },
+    progress.style.display = "block";
+    progress.value = percentage;
+    progressText.textContent = `Uploading: ${percentage}%`;
+
+    console.log("Upload progress:", percentage + "%");
+},
             onSuccess: async function() {
                 progressText.textContent = "Upload complete. Registering dataset...";
 
