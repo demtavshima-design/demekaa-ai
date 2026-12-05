@@ -1650,9 +1650,29 @@ def chat_page():
 <input type="hidden" id="dataset">
 <button onclick="uploadFile()">Upload Dataset</button>
 
-<div id="upload-status" style="margin: 10px 0;">
-    <progress id="upload-progress" value="0" max="100" style="width: 100%; display: none;"></progress>
-    <p id="upload-progress-text"></p>
+<div id="upload-status" style="margin: 15px 0;">
+    <div id="upload-progress-track" style="
+        display: none;
+        width: 100%;
+        height: 18px;
+        background: #e5e7eb;
+        border-radius: 20px;
+        overflow: hidden;
+    ">
+        <div id="upload-progress-fill" style="
+            width: 0%;
+            height: 100%;
+            background: #187044;
+            border-radius: 20px;
+            transition: width 0.2s ease;
+        "></div>
+    </div>
+
+    <p id="upload-progress-text" style="
+        font-weight: bold;
+        text-align: center;
+        margin-top: 8px;
+    "></p>
 </div>
 
 <hr>
@@ -1684,11 +1704,14 @@ def chat_page():
         <script>
         let history = [];
         let chartInstance = null;
-         async function uploadFile() {
+        
+async function uploadFile() {
     const fileInput = document.getElementById("file");
     const datasetInput = document.getElementById("dataset");
-    const progress = document.getElementById("upload-progress");
+    const progressTrack = document.getElementById("upload-progress-track");
+    const progressFill = document.getElementById("upload-progress-fill");
     const progressText = document.getElementById("upload-progress-text");
+    const uploadButton = document.querySelector('button[onclick="uploadFile()"]');
 
     if (!fileInput.files.length) {
         alert("Please select an Excel or CSV file.");
@@ -1703,9 +1726,12 @@ def chat_page():
         return;
     }
 
-    progress.style.display = "block";
-    progress.value = 0;
-    progressText.textContent = "Preparing upload...";
+    uploadButton.disabled = true;
+    uploadButton.textContent = "Uploading...";
+
+    progressTrack.style.display = "block";
+    progressFill.style.width = "0%";
+    progressText.textContent = "Preparing upload... 0%";
 
     try {
         const prepareResponse = await fetch(
@@ -1723,30 +1749,37 @@ def chat_page():
             endpoint: uploadDetails.upload_endpoint,
             chunkSize: 6 * 1024 * 1024,
             retryDelays: [0, 3000, 5000, 10000, 20000],
+
             headers: {
                 "apikey": uploadDetails.publishable_key,
                 "x-signature": uploadDetails.token
             },
+
             metadata: {
                 bucketName: "datasets",
                 objectName: uploadDetails.path,
                 contentType: file.type || "application/octet-stream"
             },
+
+            onProgress: function(bytesUploaded, bytesTotal) {
+                const percentage = bytesTotal > 0
+                    ? Math.min(99, Math.round((bytesUploaded / bytesTotal) * 100))
+                    : 0;
+
+                progressFill.style.width = percentage + "%";
+                progressText.textContent =
+                    `Uploading ${file.name}: ${percentage}%`;
+            },
+
             onError: function(error) {
                 progressText.textContent = "Upload failed.";
+
+                uploadButton.disabled = false;
+                uploadButton.textContent = "Upload Dataset";
+
                 alert("Upload error: " + error.message);
             },
-            onProgress: function(bytesUploaded, bytesTotal) {
-    const percentage = bytesTotal > 0
-        ? Math.round((bytesUploaded / bytesTotal) * 100)
-        : 0;
 
-    progress.style.display = "block";
-    progress.value = percentage;
-    progressText.textContent = `Uploading: ${percentage}%`;
-
-    console.log("Upload progress:", percentage + "%");
-},
             onSuccess: async function() {
                 progressText.textContent = "Upload complete. Registering dataset...";
 
@@ -1766,7 +1799,9 @@ def chat_page():
                     const result = await completeResponse.json();
 
                     if (!completeResponse.ok) {
-                        throw new Error(result.detail || "Dataset registration failed");
+                        throw new Error(
+                            result.detail || "Dataset registration failed"
+                        );
                     }
 
                     datasetInput.value = result.dataset.id;
@@ -1775,10 +1810,20 @@ def chat_page():
                     document.getElementById("chat").textContent =
                         "File uploaded and registered. Ask your first question.";
 
-                    progressText.textContent = "Upload successful. 100%";
+                    progressFill.style.width = "100%";
+                    progressText.textContent = "Upload successful: 100%";
+
+                    uploadButton.textContent = "Upload Dataset";
+                    uploadButton.disabled = false;
+
                     alert("File uploaded successfully.");
+
                 } catch (error) {
                     progressText.textContent = "Registration failed.";
+
+                    uploadButton.disabled = false;
+                    uploadButton.textContent = "Upload Dataset";
+
                     alert("Registration error: " + error.message);
                 }
             }
@@ -1787,11 +1832,15 @@ def chat_page():
         upload.start();
 
     } catch (error) {
-        progressText.textContent = "Upload failed.";
+        progressText.textContent = "Upload failed: " + error.message;
+
+        uploadButton.disabled = false;
+        uploadButton.textContent = "Upload Dataset";
+
         alert("Upload error: " + error.message);
     }
 }
-            
+
       
 async function sendMessage() {
     const dataset_id = document.getElementById("dataset").value.trim();
