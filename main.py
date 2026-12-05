@@ -1852,10 +1852,9 @@ async function sendMessage() {
         return;
     }
 
-    chat.textContent += "\n\nYou: " + message;
+    chat.textContent += "\\n\\nYou: " + message;
     document.getElementById("message").value = "";
-    chat.textContent += "\n\nAI: Thinking...";
-
+    chat.textContent += "\\n\\nAI: Thinking...";
     try {
         const response = await fetch("/chat", {
             method: "POST",
@@ -1881,7 +1880,7 @@ async function sendMessage() {
             "AI: " + result.answer
         );
 
-        if (/\b(chart|plot|graph|visuali[sz]e)\b/i.test(message)) {
+        if (/\\b(chart|plot|graph|visuali[sz]e)\\b/i.test(message)) {
             try {
                 const chartResponse = await fetch("/chart", {
                     method: "POST",
@@ -1934,7 +1933,7 @@ async function sendMessage() {
                 });
 
             } catch (chartError) {
-                chat.textContent += "\n\nChart error: " + chartError.message;
+                chat.textContent += "\\n\\nChart error: " + chartError.message;
             }
         }
 
