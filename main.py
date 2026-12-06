@@ -637,67 +637,299 @@ def chat_with_dataset(request: ChatRequest):
             raise HTTPException(status_code=404, detail="Dataset not found")
 
         dataset = response.data[0]
+        columns = dataset.get("columns", [])
 
-        # Older datasets are stored directly in the database
-        if not dataset.get("storage_path"):
-            sample_data = dataset.get("data", [])[:100]
-            columns = dataset.get("columns", [])
-
-        else:
-            sample_data = []
-            columns = dataset.get("columns", [])
-
-            # Read a small sample instead of sending the full workbook to Gemini
-            for batch in iter_stored_batches(
+        # Read the complete dataset in batches of 5,000 rows
+        if dataset.get("storage_path"):
+            batches = iter_stored_batches(
                 supabase,
                 dataset["storage_path"],
                 dataset["name"],
-                dataset["file_type"]
-            ):
-                remaining = 100 - len(sample_data)
+                dataset["file_type"],
+                batch_size=5000
+            )
+        else:
+            old_df = pd.DataFrame(dataset.get("data", []))
 
-                if remaining <= 0:
-                    break
+            def old_batches():
+                for start in range(0, len(old_df), 5000):
+                    yield old_df.iloc[start:start + 5000]
 
-                sample_data.extend(
-                    batch.head(remaining).to_dict(orient="records")
+            batches = old_batches()
+
+        # Identify columns
+        column_lookup = {
+            str(column).strip().lower(): column
+            for column in columns
+        }
+
+        invoice_col = column_lookup.get("invoice")
+        quantity_col = column_lookup.get("quantity")
+        price_col = column_lookup.get("price")
+        date_col = column_lookup.get("invoicedate")
+        description_col = column_lookup.get("description")
+        stock_col = column_lookup.get("stockcode")
+        country_col = column_lookup.get("country")
+
+        # Full-dataset calculations
+        total_rows = 0
+        missing_values = {column: 0 for column in columns}
+
+        total_transaction_value = 0.0
+        sales_value = 0.0
+        cancelled_value = 0.0
+        cancelled_rows = 0
+        valid_sales_rows = 0
+        total_quantity = 0.0
+
+        product_revenue = {}
+        product_quantity = {}
+        country_revenue = {}
+        monthly_revenue = {}
+
+        def add_totals(target, grouped):
+            for label, value in grouped.items():
+                if pd.isna(label):
+                    continue
+
+                label = str(label).strip()
+
+                if label:
+                    target[label] = (
+                        target.get(label, 0.0) + float(value)
+                    )
+
+        # Process every batch until the entire dataset is read
+        for batch in batches:
+            if batch.empty:
+                continue
+
+            total_rows += len(batch)
+
+            for column in batch.columns:
+                missing_values[column] = (
+                    missing_values.get(column, 0)
+                    + int(batch[column].isna().sum())
                 )
 
-                if len(sample_data) >= 100:
-                    break
+            if not quantity_col or not price_col:
+                continue
 
-        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+            quantity = pd.to_numeric(
+                batch[quantity_col],
+                errors="coerce"
+            )
+
+            price = pd.to_numeric(
+                batch[price_col],
+                errors="coerce"
+            )
+
+            transaction_value = quantity * price
+
+            total_transaction_value += float(
+                transaction_value.sum()
+            )
+
+            # Identify cancellations and returns
+            cancelled = quantity.lt(0).fillna(False)
+
+            if invoice_col:
+                cancelled = cancelled | (
+                    batch[invoice_col]
+                    .astype("string")
+                    .str.upper()
+                    .str.startswith("C", na=False)
+                )
+
+            cancelled_rows += int(cancelled.sum())
+
+            cancelled_value += float(
+                transaction_value[cancelled].sum()
+            )
+
+            valid_sales = (
+                ~cancelled
+                & transaction_value.notna()
+                & quantity.notna()
+                & price.notna()
+            )
+
+            valid_sales_rows += int(valid_sales.sum())
+
+            sales_value += float(
+                transaction_value[valid_sales].sum()
+            )
+
+            total_quantity += float(
+                quantity[valid_sales].sum()
+            )
+
+            # Product revenue and quantity
+            product_col = description_col or stock_col
+
+            if product_col:
+                product_data = pd.DataFrame({
+                    "product": batch[product_col].astype("string"),
+                    "revenue": transaction_value,
+                    "quantity": quantity
+                })
+
+                product_data = product_data[valid_sales]
+
+                add_totals(
+                    product_revenue,
+                    product_data.groupby("product")["revenue"].sum()
+                )
+
+                add_totals(
+                    product_quantity,
+                    product_data.groupby("product")["quantity"].sum()
+                )
+
+            # Revenue by country
+            if country_col:
+                country_data = pd.DataFrame({
+                    "country": batch[country_col].astype("string"),
+                    "revenue": transaction_value
+                })
+
+                country_data = country_data[valid_sales]
+
+                add_totals(
+                    country_revenue,
+                    country_data.groupby("country")["revenue"].sum()
+                )
+
+            # Revenue by month
+            if date_col:
+                dates = pd.to_datetime(
+                    batch[date_col],
+                    errors="coerce",
+                    format="mixed"
+                )
+
+                monthly_data = pd.DataFrame({
+                    "month": dates.dt.strftime("%Y-%m"),
+                    "revenue": transaction_value
+                })
+
+                monthly_data = monthly_data[
+                    valid_sales & monthly_data["month"].notna()
+                ]
+
+                add_totals(
+                    monthly_revenue,
+                    monthly_data.groupby("month")["revenue"].sum()
+                )
+
+        # Rank products
+        top_products = sorted(
+            product_revenue.items(),
+            key=lambda item: item[1],
+            reverse=True
+        )[:10]
+
+        top_quantity_products = sorted(
+            product_quantity.items(),
+            key=lambda item: item[1],
+            reverse=True
+        )[:10]
+
+        # Calculate country revenue and percentage contribution
+        sorted_countries = sorted(
+            country_revenue.items(),
+            key=lambda item: item[1],
+            reverse=True
+        )
+
+        country_results = [
+            {
+                "country": name,
+                "revenue": round(value, 2),
+                "percentage_of_sales": round(
+                    value / sales_value * 100, 2
+                ) if sales_value else 0
+            }
+            for name, value in sorted_countries[:10]
+        ]
+
+        analysis = {
+            "dataset_name": dataset["name"],
+            "total_rows_processed": total_rows,
+            "registered_rows": dataset.get("row_count", "Unknown"),
+            "columns": columns,
+            "missing_values": missing_values,
+            "total_transaction_value": round(
+                total_transaction_value, 2
+            ),
+            "sales_value_excluding_cancellations": round(
+                sales_value, 2
+            ),
+            "cancelled_transaction_value": round(
+                cancelled_value, 2
+            ),
+            "cancelled_rows": cancelled_rows,
+            "valid_sales_rows": valid_sales_rows,
+            "total_quantity_sold": round(total_quantity, 2),
+
+            "top_10_products_by_revenue": [
+                {
+                    "product": name,
+                    "revenue": round(value, 2)
+                }
+                for name, value in top_products
+            ],
+
+            "top_10_products_by_quantity": [
+                {
+                    "product": name,
+                    "quantity": round(value, 2)
+                }
+                for name, value in top_quantity_products
+            ],
+
+            "top_10_countries_by_revenue": country_results,
+
+            "monthly_revenue": {
+                month: round(value, 2)
+                for month, value in sorted(monthly_revenue.items())
+            }
+        }
+
+        client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"]
+        )
 
         prompt = f"""
 You are Demekaa AI Data Analyst.
 
-Previous conversation:
-{json.dumps(request.history[-6:])}
+The following statistics were calculated by Python
+from the FULL dataset, not a sample.
 
-Answer the user's question using only the dataset information provided.
-If the answer is not available in the sample, clearly say that the sample
-does not contain enough information.
+DATASET ANALYSIS:
+{json.dumps(analysis, default=str)}
 
-Explain findings in simple language.
+PREVIOUS CONVERSATION:
+{json.dumps(request.history[-6:], default=str)}
 
-IMPORTANT:
-- The dataset may contain many more rows than the sample provided.
-- Do not present sample findings as totals or conclusions for the entire dataset.
-- Do not invent figures or calculations.
-- If the user asks for a chart, acknowledge the request. Chart generation
-  is handled separately by the application's chart feature.
-- For yearly analysis using monthly data, explain that records can be grouped by year.
-
-Dataset name: {dataset["name"]}
-Total registered rows: {dataset.get("row_count", "Unknown")}
-Dataset columns: {json.dumps(columns)}
-Sample rows provided: {len(sample_data)}
-
-Dataset sample:
-{json.dumps(sample_data, default=str)}
-
-User question:
+USER QUESTION:
 {request.message}
+
+INSTRUCTIONS:
+1. Answer using the full-dataset calculations provided.
+2. Never claim that only 100 rows were analysed.
+3. Never invent figures.
+4. Explain findings in simple language.
+5. For country revenue, use the calculated percentage_of_sales.
+6. Explain that country percentages are based on sales value
+   excluding rows flagged as cancellations.
+7. Explain that revenue is Quantity multiplied by Price.
+8. Distinguish total transaction value from sales value.
+9. If a requested calculation is not provided, say so clearly.
+10. Use tables where helpful.
+11. Do not claim a chart has been generated.
+    Chart generation is handled separately.
 """
 
         result = client.models.generate_content(
@@ -706,15 +938,18 @@ User question:
         )
 
         return {
-            "message": "Chat response generated successfully",
+            "message": "Full dataset analysis completed successfully",
             "answer": result.text
         }
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
 @app.post("/chart")
 def generate_chart(request: ChartRequest):
