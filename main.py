@@ -10,7 +10,7 @@ from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from supabase import create_client, Client
 from fastapi.responses import RedirectResponse
@@ -46,6 +46,40 @@ def get_supabase() -> Client:
         )
 
     return create_client(url, key)
+
+def save_google_credentials(credentials):
+    credentials_data = json.loads(credentials.to_json())
+
+    supabase = get_supabase()
+
+    supabase.table("google_oauth_tokens").upsert(
+        {
+            "id": 1,
+            "credentials": credentials_data
+        },
+        on_conflict="id"
+    ).execute()
+
+
+def get_google_credentials():
+    supabase = get_supabase()
+
+    result = (
+        supabase.table("google_oauth_tokens")
+        .select("credentials")
+        .eq("id", 1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    return Credentials.from_authorized_user_info(
+        result.data[0]["credentials"],
+        scopes=[
+            "https://www.googleapis.com/auth/meetings.space.readonly"
+        ]
+    )
 
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
@@ -317,6 +351,72 @@ def prepare_upload(filename: str, extension: str):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/auth/google")
+async def auth_google(request: Request):
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+                "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [os.getenv("GOOGLE_REDIRECT_URI")]
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/meetings.space.readonly"
+        ]
+    )
+
+    flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
+
+    authorization_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent"
+    )
+
+    request.session["google_oauth_state"] = state
+
+    return RedirectResponse(authorization_url)
+
+@app.get("/auth/google/callback")
+async def auth_google_callback(request: Request):
+    state = request.session.get("google_oauth_state")
+
+    if not state or request.query_params.get("state") != state:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Google OAuth state"
+        )
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+                "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [os.getenv("GOOGLE_REDIRECT_URI")]
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/meetings.space.readonly"
+        ],
+        state=state
+    )
+
+    flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
+    flow.fetch_token(code=request.query_params.get("code"))
+
+    save_google_credentials(flow.credentials)
+
+    request.session.pop("google_oauth_state", None)
+
+    return HTMLResponse(
+        "Google Meet connected successfully. You can close this page and return to Demekaa AI."
+    )
 
 @app.get("/")
 def home():
