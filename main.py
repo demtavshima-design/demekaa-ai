@@ -1934,6 +1934,27 @@ def chat_page():
             <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
             <button onclick="sendMessage()">Send Message</button>
         </div>
+        
+<!-- MEETING ASSISTANT -->
+<div class="container" id="meeting-assistant">
+    <h2>Meeting Assistant</h2>
+    <p>Upload a meeting transcript to generate a structured meeting report.</p>
+
+    <label for="meeting-file">Choose meeting transcript:</label>
+    <input
+        type="file"
+        id="meeting-file"
+        accept=".pdf,.docx,.txt,.vtt,.srt"
+    >
+
+    <button onclick="analyzeMeeting()">Analyse Meeting</button>
+
+    <p id="meeting-status"></p>
+
+    <div id="meeting-result"></div>
+</div>
+<!-- END MEETING ASSISTANT -->
+
 <script src="https://cdn.jsdelivr.net/npm/tus-js-client@4/dist/tus.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
         <script>
@@ -2262,6 +2283,116 @@ history = [];
 
     } catch (error) {
         resultDiv.innerHTML = "Cleaning error: " + error.message;
+    }
+}
+
+async function analyzeMeeting() {
+    const fileInput = document.getElementById("meeting-file");
+    const status = document.getElementById("meeting-status");
+    const resultDiv = document.getElementById("meeting-result");
+    const button = document.querySelector(
+        '#meeting-assistant button[onclick="analyzeMeeting()"]'
+    );
+
+    if (!fileInput.files.length) {
+        alert("Please select a meeting transcript.");
+        return;
+    }
+
+    const file = fileInput.files[0];
+    const formData = new FormData();
+    formData.append("file", file);
+
+    button.disabled = true;
+    button.textContent = "Analysing Meeting...";
+    status.textContent = "Please wait. Analysing your transcript...";
+    resultDiv.innerHTML = "";
+
+    try {
+        const response = await fetch("/meeting/analyze", {
+            method: "POST",
+            body: formData
+        });
+
+        const result = await response.json();
+
+        if (!response.ok) {
+            throw new Error(result.detail || "Meeting analysis failed.");
+        }
+
+        const report = result.report;
+
+        const escapeHTML = (value) => String(value ?? "Not specified")
+            .replace(/[&<>"']/g, character => ({
+                "&": "&amp;",
+                "<": "&lt;",
+                ">": "&gt;",
+                '"': "&quot;",
+                "'": "&#039;"
+            })[character]);
+
+        const makeList = (items) => {
+            if (!Array.isArray(items) || !items.length) {
+                return "<li>None specified</li>";
+            }
+
+            return items.map(item =>
+                `<li>${escapeHTML(item)}</li>`
+            ).join("");
+        };
+
+        const actionRows = (report.action_points || []).map(item => `
+            <tr>
+                <td>${escapeHTML(item.task)}</td>
+                <td>${escapeHTML(item.owner)}</td>
+                <td>${escapeHTML(item.deadline)}</td>
+            </tr>
+        `).join("");
+
+        resultDiv.innerHTML = `
+            <hr>
+            <h3>${escapeHTML(report.meeting_title)}</h3>
+
+            <h4>Summary</h4>
+            <p>${escapeHTML(report.summary)}</p>
+
+            <h4>Participants</h4>
+            <ul>${makeList(report.participants)}</ul>
+
+            <h4>Key Discussions</h4>
+            <ul>${makeList(report.key_discussions)}</ul>
+
+            <h4>Decisions</h4>
+            <ul>${makeList(report.decisions)}</ul>
+
+            <h4>Action Points</h4>
+            <div style="overflow-x:auto;">
+                <table border="1" cellpadding="8" cellspacing="0"
+                    style="width:100%; border-collapse:collapse;">
+                    <tr>
+                        <th>Task</th>
+                        <th>Owner</th>
+                        <th>Deadline</th>
+                    </tr>
+                    ${actionRows || "<tr><td colspan='3'>No action points specified</td></tr>"}
+                </table>
+            </div>
+
+            <h4>Unresolved Issues</h4>
+            <ul>${makeList(report.unresolved_issues)}</ul>
+
+            <h4>Follow-up Recommendations</h4>
+            <ul>${makeList(report.follow_up_recommendations)}</ul>
+        `;
+
+        status.textContent = "Meeting analysis completed successfully.";
+
+    } catch (error) {
+        status.textContent = "Meeting analysis failed: " + error.message;
+
+    } finally {
+        button.disabled = false;
+        button.textContent = "Analyse Meeting";
     }
 }
 
