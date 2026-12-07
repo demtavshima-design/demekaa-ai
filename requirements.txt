@@ -8,3 +8,5 @@ openpyxl
 google-genai
 pypdf
 python-docx
+google-auth
+google-auth-oauthlib
