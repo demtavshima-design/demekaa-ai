@@ -6,3 +6,5 @@ python-dotenv
 python-multipart
 openpyxl
 google-genai
+pypdf
+python-docx
