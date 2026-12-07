@@ -2275,3 +2275,211 @@ history = [];
     </body>
     </html>
     """
+
+def extract_meeting_text(file_bytes, extension):
+    """Extract readable text from supported meeting transcript files."""
+
+    if extension == "pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(file_bytes))
+        return "\n".join(
+            page.extract_text() or ""
+            for page in reader.pages
+        )
+
+    elif extension == "docx":
+        from docx import Document
+
+        document = Document(io.BytesIO(file_bytes))
+
+        paragraphs = [
+            paragraph.text
+            for paragraph in document.paragraphs
+            if paragraph.text.strip()
+        ]
+
+        for table in document.tables:
+            for row in table.rows:
+                paragraphs.append(
+                    " | ".join(cell.text for cell in row.cells)
+                )
+
+        return "\n".join(paragraphs)
+
+    elif extension in ["txt", "vtt", "srt"]:
+        text = file_bytes.decode("utf-8-sig", errors="replace")
+
+        if extension in ["vtt", "srt"]:
+            cleaned_lines = []
+
+            for line in text.splitlines():
+                stripped = line.strip()
+
+                if not stripped:
+                    continue
+
+                if stripped.upper() == "WEBVTT":
+                    continue
+
+                if stripped.isdigit():
+                    continue
+
+                if "-->" in stripped:
+                    continue
+
+                cleaned_lines.append(stripped)
+
+            return "\n".join(cleaned_lines)
+
+        return text
+
+    return ""
+
+
+@app.post("/meeting/analyze")
+async def analyze_meeting(file: UploadFile = File(...)):
+    """Analyse an uploaded meeting transcript using Gemini."""
+
+    allowed_extensions = ["pdf", "docx", "txt", "vtt", "srt"]
+
+    filename = file.filename or "meeting_transcript"
+    extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+    if extension not in allowed_extensions:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file. Upload PDF, DOCX, TXT, VTT or SRT."
+        )
+
+    try:
+        file_bytes = await file.read()
+
+        if not file_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded file is empty."
+            )
+
+        if len(file_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="File is too large. Maximum upload size is 10 MB."
+            )
+
+        transcript = extract_meeting_text(file_bytes, extension)
+
+        if not transcript.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="No readable meeting transcript text was found."
+            )
+
+        if len(transcript) > 100000:
+            raise HTTPException(
+                status_code=413,
+                detail="Transcript is too long. Please upload a shorter transcript."
+            )
+
+        client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"]
+        )
+
+        prompt = f"""
+You are Demekaa AI Meeting Assistant.
+
+Analyse the meeting transcript below carefully.
+
+Do not invent information. If an owner, date, deadline or decision
+is not stated, write "Not specified".
+
+Return ONLY valid JSON using this exact structure:
+
+{{
+    "meeting_title": "",
+    "summary": "",
+    "participants": [],
+    "key_discussions": [],
+    "decisions": [],
+    "action_points": [
+        {{
+            "task": "",
+            "owner": "Not specified",
+            "deadline": "Not specified"
+        }}
+    ],
+    "unresolved_issues": [],
+    "follow_up_recommendations": []
+}}
+
+Requirements:
+- Summarise the purpose and important outcomes of the meeting.
+- Identify the main topics discussed.
+- Separate confirmed decisions from suggestions.
+- Extract tasks that participants agreed to carry out.
+- Include owners and deadlines only when supported by the transcript.
+- Identify questions or issues that remain unresolved.
+- Recommend practical follow-up actions.
+- Do not invent participants or meeting dates.
+- Use clear, professional language.
+
+MEETING TRANSCRIPT:
+
+{transcript}
+"""
+
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt
+        )
+
+        response_text = (result.text or "").strip()
+
+        if not response_text:
+            raise HTTPException(
+                status_code=502,
+                detail="The AI returned an empty meeting report."
+            )
+
+        # Remove optional Markdown code fences.
+        if response_text.startswith("```"):
+            response_text = response_text.replace("```json", "", 1)
+            response_text = response_text.replace("```", "").strip()
+
+        # Extract the JSON object.
+        start = response_text.find("{")
+        end = response_text.rfind("}")
+
+        if start == -1 or end == -1:
+            raise HTTPException(
+                status_code=502,
+                detail="The AI did not return a valid meeting report."
+            )
+
+        report = json.loads(response_text[start:end + 1])
+
+        return {
+            "message": "Meeting transcript analysed successfully",
+            "filename": filename,
+            "report": report
+        }
+
+    except HTTPException:
+        raise
+
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=502,
+            detail="The AI returned a report that could not be read. Please try again."
+        )
+
+    except Exception as error:
+        print("Meeting analysis error:", str(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Meeting analysis failed. Please try again."
+        )
+
+    finally:
+        await file.close()
