@@ -507,10 +507,19 @@ async def get_google_meeting_transcript(conference_record: str):
         ]
 
         if not available_transcripts:
-            raise HTTPException(
-                status_code=404,
-                detail="No completed transcript is available for this meeting. Check whether transcription was enabled."
-            )
+    return {
+        "connected": True,
+        "message": "No completed transcript is available.",
+        "transcript_status": [
+            {
+                "name": item.get("name"),
+                "state": item.get("state"),
+                "startTime": item.get("startTime"),
+                "endTime": item.get("endTime")
+            }
+            for item in transcripts
+        ]
+    }
 
         transcript = available_transcripts[-1]
         transcript_name = transcript["name"]
