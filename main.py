@@ -465,6 +465,105 @@ async def get_google_meeting_records():
             detail=f"Could not retrieve Google Meet records: {str(e)}"
         )
 
+@app.get("/meeting/google/transcript")
+async def get_google_meeting_transcript(conference_record: str):
+    credentials = get_google_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Google Meet is not connected. Please connect your Google account first."
+        )
+
+    if not conference_record.startswith("conferenceRecords/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid conference record name."
+        )
+
+    try:
+        meet_service = build(
+            "meet",
+            "v2",
+            credentials=credentials,
+            cache_discovery=False
+        )
+
+        transcript_result = (
+            meet_service.conferenceRecords()
+            .transcripts()
+            .list(
+                parent=conference_record,
+                pageSize=100
+            )
+            .execute()
+        )
+
+        transcripts = transcript_result.get("transcripts", [])
+
+        available_transcripts = [
+            item for item in transcripts
+            if item.get("state") == "FILE_GENERATED"
+        ]
+
+        if not available_transcripts:
+            raise HTTPException(
+                status_code=404,
+                detail="No completed transcript is available for this meeting. Check whether transcription was enabled."
+            )
+
+        transcript = available_transcripts[-1]
+        transcript_name = transcript["name"]
+
+        entries = []
+        page_token = None
+
+        while True:
+            request_args = {
+                "parent": transcript_name,
+                "pageSize": 100
+            }
+
+            if page_token:
+                request_args["pageToken"] = page_token
+
+            result = (
+                meet_service.conferenceRecords()
+                .transcripts()
+                .entries()
+                .list(**request_args)
+                .execute()
+            )
+
+            entries.extend(result.get("transcriptEntries", []))
+
+            page_token = result.get("nextPageToken")
+
+            if not page_token:
+                break
+
+        transcript_text = "\n".join(
+            f"{entry.get('participant', 'Unknown speaker')}: {entry.get('text', '')}"
+            for entry in entries
+        )
+
+        return {
+            "connected": True,
+            "transcript": transcript,
+            "entry_count": len(entries),
+            "entries": entries,
+            "transcript_text": transcript_text
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not retrieve meeting transcript: {str(e)}"
+        )
+
 @app.get("/")
 def home():
     return {
