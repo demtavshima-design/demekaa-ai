@@ -506,21 +506,20 @@ async def get_google_meeting_transcript(conference_record: str):
             if item.get("state") == "FILE_GENERATED"
         ]
 
-        if not available_transcripts:
-    return {
-        "connected": True,
-        "message": "No completed transcript is available.",
-        "transcript_status": [
-            {
-                "name": item.get("name"),
-                "state": item.get("state"),
-                "startTime": item.get("startTime"),
-                "endTime": item.get("endTime")
+                              if not available_transcripts:
+            return {
+                "connected": True,
+                "message": "No completed transcript is available.",
+                "transcript_status": [
+                    {
+                        "name": item.get("name"),
+                        "state": item.get("state"),
+                        "startTime": item.get("startTime"),
+                        "endTime": item.get("endTime")
+                    }
+                    for item in transcripts
+                ]
             }
-            for item in transcripts
-        ]
-    }
-
         transcript = available_transcripts[-1]
         transcript_name = transcript["name"]
 
@@ -2871,6 +2870,7 @@ MEETING TRANSCRIPT:
 
     except Exception as error:
         print("Meeting analysis error:", str(error))
+        
 
         raise HTTPException(
             status_code=500,
