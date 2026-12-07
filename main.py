@@ -13,6 +13,11 @@ from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse
 from supabase import create_client, Client
+from fastapi.responses import RedirectResponse
+from google_auth_oauthlib.flow import Flow
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from starlette.middleware.sessions import SessionMiddleware
 
 app = FastAPI(
     title="Demekaa AI Data Analyst",
@@ -23,6 +28,11 @@ app = FastAPI(
         "metrics": False,
         "logs": False
     }
+)
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.getenv("SESSION_SECRET")
 )
 
 def get_supabase() -> Client:
