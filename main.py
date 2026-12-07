@@ -16,6 +16,7 @@ from supabase import create_client, Client
 from fastapi.responses import RedirectResponse
 from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request as GoogleAuthRequest
 from googleapiclient.discovery import build
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -74,13 +75,21 @@ def get_google_credentials():
     if not result.data:
         return None
 
-    return Credentials.from_authorized_user_info(
+    credentials = Credentials.from_authorized_user_info(
         result.data[0]["credentials"],
         scopes=[
             "https://www.googleapis.com/auth/meetings.space.readonly"
         ]
     )
 
+    if credentials.expired:
+        if not credentials.refresh_token:
+            return None
+
+        credentials.refresh(GoogleAuthRequest())
+        save_google_credentials(credentials)
+
+    return credentials
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
         supabase.storage
@@ -419,6 +428,42 @@ async def auth_google_callback(request: Request):
     return HTMLResponse(
         "Google Meet connected successfully. You can close this page and return to Demekaa AI."
     )
+
+@app.get("/meeting/google/records")
+async def get_google_meeting_records():
+    credentials = get_google_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Google Meet is not connected. Please connect your Google account first."
+        )
+
+    try:
+        meet_service = build(
+            "meet",
+            "v2",
+            credentials=credentials,
+            cache_discovery=False
+        )
+
+        result = (
+            meet_service.conferenceRecords()
+            .list(pageSize=100)
+            .execute()
+        )
+
+        return {
+            "connected": True,
+            "meetings": result.get("conferenceRecords", []),
+            "nextPageToken": result.get("nextPageToken")
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not retrieve Google Meet records: {str(e)}"
+        )
 
 @app.get("/")
 def home():
