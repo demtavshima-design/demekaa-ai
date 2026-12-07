@@ -378,6 +378,7 @@ async def auth_google(request: Request):
     )
 
     request.session["google_oauth_state"] = state
+    request.session["google_code_verifier"] = flow.code_verifier
 
     return RedirectResponse(authorization_url)
 
@@ -404,7 +405,8 @@ async def auth_google_callback(request: Request):
         scopes=[
             "https://www.googleapis.com/auth/meetings.space.readonly"
         ],
-        state=state
+        state=state,
+        code_verifier=request.session.get("google_code_verifier")
     )
 
     flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
