@@ -686,7 +686,7 @@ if not code:
 
 flow.fetch_token(code=code)
 
-    save_gmail_credentials(flow.credentials)
+save_gmail_credentials(flow.credentials)
 
     request.session.pop("gmail_oauth_state", None)
     request.session.pop("gmail_code_verifier", None)
