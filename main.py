@@ -5,6 +5,10 @@ import uuid
 import tempfile
 import gzip
 from urllib.request import urlopen
+from urllib.request import Request as URLRequest
+import base64
+import secrets
+from urllib.parse import urlencode
 import pandas as pd
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl import load_workbook
@@ -90,6 +94,15 @@ def get_google_credentials():
         save_google_credentials(credentials)
 
     return credentials
+
+def save_read_ai_credentials(credentials):
+    supabase = get_supabase()
+
+    supabase.table("read_ai_oauth_tokens").upsert({
+        "id": 1,
+        "credentials": credentials
+    }).execute()
+
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
         supabase.storage
@@ -821,6 +834,11 @@ class ChatRequest(BaseModel):
     dataset_id: str
     message: str
     history: list[dict] = []
+
+class ReadAITokenRequest(BaseModel):
+    password: str
+    code: str
+    code_verifier: str
 
 class ChartRequest(BaseModel):
     dataset_id: str
