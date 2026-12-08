@@ -2829,6 +2829,46 @@ def chat_page():
             <textarea id="message" placeholder="Ask a question about your data..." rows="3"></textarea>
             <button onclick="sendMessage()">Send Message</button>
         </div>
+
+
+<!-- GMAIL ASSISTANT -->
+
+<div class="container" id="gmail-assistant">
+
+  <h2>Gmail Assistant</h2>
+
+  <p>Connect your Gmail account to search, read and summarise emails with AI.</p>
+
+  <button type="button" onclick="connectGmail()">
+    Connect Gmail
+  </button>
+
+  <div id="gmail-status" style="margin: 12px 0;"></div>
+
+  <hr>
+
+  <h3>Search Emails</h3>
+
+  <input
+    type="text"
+    id="gmail-query"
+    placeholder="Search emails (e.g. in:inbox)"
+  >
+
+  <button type="button" onclick="searchGmail()">
+    Search Emails
+  </button>
+
+  <div id="gmail-results" style="margin-top: 15px;"></div>
+
+  <hr>
+
+  <div id="gmail-email-view"></div>
+
+  <div id="gmail-analysis" style="margin-top: 15px;"></div>
+
+</div>
+
         
 <!-- MEETING ASSISTANT -->
 <div class="container" id="meeting-assistant">
@@ -3420,6 +3460,121 @@ async function importReadAIMeeting(meetingId) {
                     sendMessage();
                 }
             });
+function connectGmail() {
+    window.location.href = "/gmail/connect";
+}
+
+function escapeGmailHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, function(char) {
+        return {
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;"
+        }[char];
+    });
+}
+
+async function searchGmail() {
+    const query = document.getElementById("gmail-query").value.trim() || "in:inbox";
+    const resultsBox = document.getElementById("gmail-results");
+
+    resultsBox.innerHTML = "Searching your Gmail...";
+
+    try {
+        const response = await fetch(
+            "/gmail/messages?q=" + encodeURIComponent(query) + "&max_results=10"
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Could not search Gmail.");
+        }
+
+        if (!data.messages || data.messages.length === 0) {
+            resultsBox.innerHTML = "No emails found.";
+            return;
+        }
+
+        resultsBox.innerHTML = data.messages.map(function(email) {
+            return `
+                <div style="border:1px solid #ccc; padding:12px; margin:10px 0; border-radius:8px;">
+                    <strong>${escapeGmailHtml(email.subject)}</strong>
+                    <p>From: ${escapeGmailHtml(email.from)}</p>
+                    <p>Date: ${escapeGmailHtml(email.date)}</p>
+                    <p>${escapeGmailHtml(email.snippet)}</p>
+                    <button type="button" onclick="openGmailEmail('${escapeGmailHtml(email.id)}')">
+                        Open Email
+                    </button>
+                </div>
+            `;
+        }).join("");
+
+    } catch (error) {
+        resultsBox.innerHTML = escapeGmailHtml(error.message);
+    }
+}
+
+async function openGmailEmail(messageId) {
+    const view = document.getElementById("gmail-email-view");
+    const analysis = document.getElementById("gmail-analysis");
+
+    view.innerHTML = "Loading email...";
+    analysis.innerHTML = "";
+
+    try {
+        const response = await fetch(
+            "/gmail/message/" + encodeURIComponent(messageId)
+        );
+
+        const email = await response.json();
+
+        if (!response.ok) {
+            throw new Error(email.detail || "Could not open email.");
+        }
+
+        view.innerHTML = `
+            <h3>${escapeGmailHtml(email.subject)}</h3>
+            <p><strong>From:</strong> ${escapeGmailHtml(email.from)}</p>
+            <p><strong>Date:</strong> ${escapeGmailHtml(email.date)}</p>
+            <div style="white-space:pre-wrap; border:1px solid #ccc; padding:12px; border-radius:8px;">${escapeGmailHtml(email.body || email.snippet)}</div>
+            <button type="button" onclick="summariseGmailEmail('${escapeGmailHtml(messageId)}')">
+                Summarise with AI
+            </button>
+        `;
+
+    } catch (error) {
+        view.innerHTML = escapeGmailHtml(error.message);
+    }
+}
+
+async function summariseGmailEmail(messageId) {
+    const analysis = document.getElementById("gmail-analysis");
+
+    analysis.innerHTML = "AI is analysing this email...";
+
+    try {
+        const response = await fetch(
+            "/gmail/summarise/" + encodeURIComponent(messageId)
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Email analysis failed.");
+        }
+
+        analysis.innerHTML = `
+            <h3>AI Email Analysis</h3>
+            <div style="white-space:pre-wrap; border:1px solid #ccc; padding:12px; border-radius:8px;">${escapeGmailHtml(data.analysis)}</div>
+        `;
+
+    } catch (error) {
+        analysis.innerHTML = escapeGmailHtml(error.message);
+    }
+}
         </script>
     </body>
     </html>
