@@ -847,6 +847,106 @@ async def gmail_message(message_id: str):
 
     return email_data
 
+
+
+@app.get("/gmail/summarise/{message_id}")
+async def summarise_gmail_message(message_id: str):
+    credentials = get_gmail_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Connect your Gmail account first."
+        )
+
+    service = build(
+        "gmail",
+        "v1",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    try:
+        message = service.users().messages().get(
+            userId="me",
+            id=message_id,
+            format="full"
+        ).execute()
+
+    except Exception:
+        raise HTTPException(
+            status_code=404,
+            detail="Email not found or could not be retrieved."
+        )
+
+    payload = message.get("payload", {})
+    headers = payload.get("headers", [])
+
+    email_data = {
+        "from": "",
+        "subject": "",
+        "date": "",
+        "body": "\n".join(extract_gmail_body(payload))
+    }
+
+    for header in headers:
+        name = header.get("name", "").lower()
+
+        if name in email_data:
+            email_data[name] = header.get("value", "")
+
+    if not email_data["body"].strip():
+        raise HTTPException(
+            status_code=400,
+            detail="This email has no readable text body."
+        )
+
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"]
+    )
+
+    prompt = f"""
+You are an email analysis assistant.
+
+Analyse the email below and provide:
+
+1. SUMMARY: Explain the main message briefly.
+2. KEY INFORMATION: Highlight important details, dates, links or instructions.
+3. ACTION ITEMS: State what the recipient needs to do, if anything.
+4. SUGGESTED REPLY: Draft a suitable professional reply. If no reply is needed, say so.
+
+Do not invent information.
+If a date or detail is unclear, say so.
+Do not send emails or create Gmail drafts.
+
+SENDER: {email_data["from"]}
+SUBJECT: {email_data["subject"]}
+DATE: {email_data["date"]}
+
+EMAIL BODY:
+{email_data["body"][:20000]}
+"""
+
+    try:
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt
+        )
+
+        return {
+            "message": "Email analysis completed successfully.",
+            "email_subject": email_data["subject"],
+            "analysis": result.text
+        }
+
+    except Exception as e:
+        print("Gmail analysis error:", str(e))
+        raise HTTPException(
+            status_code=500,
+            detail="Email analysis failed. Please try again."
+        )
+
+
 @app.get("/auth/google")
 async def auth_google(request: Request):
     flow = Flow.from_client_config(
