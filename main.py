@@ -103,6 +103,47 @@ def save_read_ai_credentials(credentials):
         "credentials": credentials
     }).execute()
 
+def exchange_read_ai_code(code, code_verifier):
+    client_id = os.getenv("READ_AI_CLIENT_ID")
+    client_secret = os.getenv("READ_AI_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        raise HTTPException(
+            status_code=500,
+            detail="Read AI credentials are not configured."
+        )
+
+    auth_string = f"{client_id}:{client_secret}"
+    encoded_auth = base64.b64encode(
+        auth_string.encode("utf-8")
+    ).decode("utf-8")
+
+    data = urlencode({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": "https://api.read.ai/oauth/ui",
+        "code_verifier": code_verifier
+    }).encode("utf-8")
+
+    request = URLRequest(
+        "https://authn.read.ai/oauth2/token",
+        data=data,
+        headers={
+            "Authorization": f"Basic {encoded_auth}",
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        method="POST"
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Read AI token exchange failed. Please check the authorization details and try again."
+        )
+
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
         supabase.storage
@@ -853,6 +894,46 @@ class CompleteUploadRequest(BaseModel):
     path: str
     filename: str
     extension: str
+
+@app.post("/read-ai/connect")
+def connect_read_ai(request: ReadAITokenRequest):
+    setup_password = os.getenv("READ_AI_SETUP_PASSWORD")
+
+    if not setup_password:
+        raise HTTPException(
+            status_code=500,
+            detail="Read AI setup password is not configured."
+        )
+
+    if not secrets.compare_digest(request.password, setup_password):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect setup password."
+        )
+
+    if not request.code.strip() or not request.code_verifier.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Authorization code and code verifier are required."
+        )
+
+    token_data = exchange_read_ai_code(
+        request.code.strip(),
+        request.code_verifier.strip()
+    )
+
+    if not token_data.get("access_token"):
+        raise HTTPException(
+            status_code=502,
+            detail="Read AI did not return an access token."
+        )
+
+    save_read_ai_credentials(token_data)
+
+    return {
+        "connected": True,
+        "message": "Read AI connected successfully."
+    }
 
 @app.post("/complete-upload")
 def complete_upload(request: CompleteUploadRequest):
