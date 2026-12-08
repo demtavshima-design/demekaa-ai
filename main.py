@@ -96,6 +96,51 @@ def get_google_credentials():
 
     return credentials
 
+
+def save_gmail_credentials(credentials):
+    credentials_data = json.loads(credentials.to_json())
+
+    supabase = get_supabase()
+
+    supabase.table("gmail_oauth_tokens").upsert(
+        {
+            "id": 1,
+            "credentials": credentials_data
+        },
+        on_conflict="id"
+    ).execute()
+
+
+def get_gmail_credentials():
+    supabase = get_supabase()
+
+    result = (
+        supabase.table("gmail_oauth_tokens")
+        .select("credentials")
+        .eq("id", 1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    credentials = Credentials.from_authorized_user_info(
+        result.data[0]["credentials"],
+        scopes=[
+            "https://www.googleapis.com/auth/gmail.readonly"
+        ]
+    )
+
+    if credentials.expired:
+        if not credentials.refresh_token:
+            return None
+
+        credentials.refresh(GoogleAuthRequest())
+        save_gmail_credentials(credentials)
+
+    return credentials
+
+
 def save_read_ai_credentials(credentials):
     saved_credentials = dict(credentials)
     expires_in = int(saved_credentials.get("expires_in", 600))
@@ -561,6 +606,167 @@ def prepare_upload(filename: str, extension: str):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/gmail/connect")
+async def gmail_connect(request: Request):
+    client_id = os.getenv("GMAIL_GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GMAIL_GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv("GMAIL_GOOGLE_REDIRECT_URI")
+
+    if not client_id or not client_secret or not redirect_uri:
+        raise HTTPException(
+            status_code=500,
+            detail="Gmail OAuth environment variables are missing."
+        )
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [redirect_uri]
+            }
+        },
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        redirect_uri=redirect_uri
+    )
+
+    authorization_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent"
+    )
+
+    request.session["gmail_oauth_state"] = state
+    request.session["gmail_code_verifier"] = flow.code_verifier
+
+    return RedirectResponse(authorization_url)
+
+
+@app.get("/gmail/callback")
+async def gmail_callback(request: Request, state: str = None):
+    saved_state = request.session.get("gmail_oauth_state")
+
+    if not saved_state or state != saved_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Gmail authorization state."
+        )
+
+    client_id = os.getenv("GMAIL_GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GMAIL_GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv("GMAIL_GOOGLE_REDIRECT_URI")
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [redirect_uri]
+            }
+        },
+        scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        state=saved_state,
+        redirect_uri=redirect_uri
+    )
+
+    flow.code_verifier = request.session.get("gmail_code_verifier")
+
+    flow.fetch_token(
+        authorization_response=str(request.url)
+    )
+
+    save_gmail_credentials(flow.credentials)
+
+    request.session.pop("gmail_oauth_state", None)
+    request.session.pop("gmail_code_verifier", None)
+
+    return HTMLResponse(
+        "<h2>Gmail connected successfully.</h2>"
+        "<p>You can return to Demekaa AI Data Analyst.</p>"
+    )
+
+@app.get("/gmail/status")
+async def gmail_status():
+    credentials = get_gmail_credentials()
+
+    if not credentials:
+        return {
+            "connected": False,
+            "message": "Gmail is not connected."
+        }
+
+    return {
+        "connected": True,
+        "message": "Gmail is connected successfully."
+    }
+
+@app.get("/gmail/messages")
+async def gmail_messages(q: str = "in:inbox", max_results: int = 10):
+    credentials = get_gmail_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Connect your Gmail account first."
+        )
+
+    if max_results < 1 or max_results > 50:
+        raise HTTPException(
+            status_code=400,
+            detail="max_results must be between 1 and 50."
+        )
+
+    service = build(
+        "gmail",
+        "v1",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    results = service.users().messages().list(
+        userId="me",
+        q=q,
+        maxResults=max_results
+    ).execute()
+
+    messages = []
+
+    for message in results.get("messages", []):
+        details = service.users().messages().get(
+            userId="me",
+            id=message["id"],
+            format="metadata",
+            metadataHeaders=["From", "To", "Subject", "Date"]
+        ).execute()
+
+        headers = details.get("payload", {}).get("headers", [])
+
+        email_data = {
+            "id": message["id"],
+            "snippet": details.get("snippet", ""),
+            "from": "",
+            "to": "",
+            "subject": "",
+            "date": ""
+        }
+
+        for header in headers:
+            name = header.get("name", "").lower()
+
+            if name in email_data:
+                email_data[name] = header.get("value", "")
+
+        messages.append(email_data)
+
+    return {
+        "total_returned": len(messages),
+        "messages": messages
+    }
 
 @app.get("/auth/google")
 async def auth_google(request: Request):
