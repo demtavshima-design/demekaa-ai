@@ -645,6 +645,7 @@ async def gmail_connect(request: Request):
     return RedirectResponse(authorization_url)
 
 
+
 @app.get("/gmail/callback")
 async def gmail_callback(request: Request, state: str = None):
     saved_state = request.session.get("gmail_oauth_state")
@@ -678,11 +679,11 @@ async def gmail_callback(request: Request, state: str = None):
 
     code = request.query_params.get("code")
 
-if not code:
-    raise HTTPException(
-        status_code=400,
-        detail="Google did not return an authorization code."
-    )
+    if not code:
+        raise HTTPException(
+            status_code=400,
+            detail="Google did not return an authorization code."
+        )
 
     flow.fetch_token(code=code)
 
@@ -690,10 +691,12 @@ if not code:
 
     request.session.pop("gmail_oauth_state", None)
     request.session.pop("gmail_code_verifier", None)
+
     return HTMLResponse(
         "<h2>Gmail connected successfully.</h2>"
         "<p>You can return to Demekaa AI Data Analyst.</p>"
     )
+
 
 @app.get("/gmail/status")
 async def gmail_status():
