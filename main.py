@@ -506,7 +506,7 @@ async def get_google_meeting_transcript(conference_record: str):
             if item.get("state") == "FILE_GENERATED"
         ]
 
-                              if not available_transcripts:
+        if not available_transcripts:
             return {
                 "connected": True,
                 "message": "No completed transcript is available.",
