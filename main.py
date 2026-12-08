@@ -8,6 +8,7 @@ from urllib.request import urlopen
 from urllib.request import Request as URLRequest
 import base64
 import secrets
+import time
 from urllib.parse import urlencode
 import pandas as pd
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
@@ -96,13 +97,16 @@ def get_google_credentials():
     return credentials
 
 def save_read_ai_credentials(credentials):
-    supabase = get_supabase()
+    saved_credentials = dict(credentials)
+    expires_in = int(saved_credentials.get("expires_in", 600))
+    saved_credentials["expires_at"] = time.time() + max(expires_in - 60, 30)
 
+    supabase = get_supabase()
     supabase.table("read_ai_oauth_tokens").upsert({
         "id": 1,
-        "credentials": credentials
+        "credentials": saved_credentials
     }).execute()
-
+    
 def exchange_read_ai_code(code, code_verifier):
     client_id = os.getenv("READ_AI_CLIENT_ID")
     client_secret = os.getenv("READ_AI_CLIENT_SECRET")
@@ -143,6 +147,149 @@ def exchange_read_ai_code(code, code_verifier):
             status_code=502,
             detail="Read AI token exchange failed. Please check the authorization details and try again."
         )
+
+def get_read_ai_credentials():
+    supabase = get_supabase()
+
+    result = supabase.table("read_ai_oauth_tokens") \
+        .select("credentials") \
+        .eq("id", 1) \
+        .single() \
+        .execute()
+
+    if not result.data or not result.data.get("credentials"):
+        raise HTTPException(
+            status_code=401,
+            detail="Read AI is not connected. Please connect Read AI again."
+        )
+
+    return result.data["credentials"]
+
+def refresh_read_ai_credentials(credentials):
+    client_id = os.getenv("READ_AI_CLIENT_ID")
+    client_secret = os.getenv("READ_AI_CLIENT_SECRET")
+    refresh_token = credentials.get("refresh_token")
+
+    if not client_id or not client_secret or not refresh_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Read AI needs to be reconnected. Please reconnect Read AI."
+        )
+
+    auth_string = f"{client_id}:{client_secret}"
+    encoded_auth = base64.b64encode(
+        auth_string.encode("utf-8")
+    ).decode("utf-8")
+
+    data = urlencode({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token
+    }).encode("utf-8")
+
+    request = URLRequest(
+        "https://authn.read.ai/oauth2/token",
+        data=data,
+        headers={
+            "Authorization": f"Basic {encoded_auth}",
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        method="POST"
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            new_credentials = json.loads(response.read().decode("utf-8"))
+
+        if not new_credentials.get("access_token"):
+            raise HTTPException(
+                status_code=502,
+                detail="Read AI did not return a new access token."
+            )
+
+        save_read_ai_credentials(new_credentials)
+        return new_credentials
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not refresh Read AI connection. Please try again."
+        )
+
+def get_read_ai_access_token():
+    credentials = get_read_ai_credentials()
+
+    expires_at = float(credentials.get("expires_at", 0))
+
+    if time.time() >= expires_at:
+        credentials = refresh_read_ai_credentials(credentials)
+
+    access_token = credentials.get("access_token")
+
+    if not access_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Read AI access token is missing. Please reconnect Read AI."
+        )
+
+    return access_token
+
+def read_ai_api_request(path, params=None):
+    access_token = get_read_ai_access_token()
+
+    query_string = urlencode(params or {}, doseq=True)
+    url = f"https://api.read.ai{path}"
+
+    if query_string:
+        url += f"?{query_string}"
+
+    request = URLRequest(
+        url,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not retrieve meeting information from Read AI. Please try again."
+        )
+
+@app.get("/read-ai/meetings")
+def get_read_ai_meetings(limit: int = 10, cursor: str = None):
+    params = {
+        "limit": min(max(limit, 1), 10)
+    }
+
+    if cursor:
+        params["cursor"] = cursor
+
+    return read_ai_api_request(
+        "/v1/meetings",
+        params=params
+    )
+
+@app.get("/read-ai/meetings/{meeting_id}")
+def get_read_ai_meeting_details(meeting_id: str):
+    return read_ai_api_request(
+        f"/v1/meetings/{meeting_id}",
+        params={
+            "expand[]": [
+                "transcript",
+                "summary",
+                "action_items",
+                "topics"
+            ]
+        }
+    )
 
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
