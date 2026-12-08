@@ -684,13 +684,12 @@ if not code:
         detail="Google did not return an authorization code."
     )
 
-flow.fetch_token(code=code)
+    flow.fetch_token(code=code)
 
-save_gmail_credentials(flow.credentials)
+    save_gmail_credentials(flow.credentials)
 
     request.session.pop("gmail_oauth_state", None)
     request.session.pop("gmail_code_verifier", None)
-
     return HTMLResponse(
         "<h2>Gmail connected successfully.</h2>"
         "<p>You can return to Demekaa AI Data Analyst.</p>"
