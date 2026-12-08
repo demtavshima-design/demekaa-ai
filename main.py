@@ -678,6 +678,7 @@ async def gmail_callback(request: Request, state: str = None):
     )
 
     flow.code_verifier = request.session.get("gmail_code_verifier")
+    print("GMAIL PKCE VERIFIER PRESENT:", bool(flow.code_verifier))
 
     code = request.query_params.get("code")
 
