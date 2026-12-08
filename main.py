@@ -716,6 +716,23 @@ async def gmail_status():
         "message": "Gmail is connected successfully."
     }
 
+def extract_gmail_body(payload):
+    body_text = []
+
+    if payload.get("mimeType") == "text/plain":
+        data = payload.get("body", {}).get("data")
+
+        if data:
+            decoded = base64.urlsafe_b64decode(
+                data + "=" * (-len(data) % 4)
+            )
+            body_text.append(decoded.decode("utf-8", errors="replace"))
+
+    for part in payload.get("parts", []):
+        body_text.extend(extract_gmail_body(part))
+
+    return body_text
+
 @app.get("/gmail/messages")
 async def gmail_messages(q: str = "in:inbox", max_results: int = 10):
     credentials = get_gmail_credentials()
@@ -778,6 +795,57 @@ async def gmail_messages(q: str = "in:inbox", max_results: int = 10):
         "total_returned": len(messages),
         "messages": messages
     }
+
+@app.get("/gmail/message/{message_id}")
+async def gmail_message(message_id: str):
+    credentials = get_gmail_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Connect your Gmail account first."
+        )
+
+    service = build(
+        "gmail",
+        "v1",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    try:
+        message = service.users().messages().get(
+            userId="me",
+            id=message_id,
+            format="full"
+        ).execute()
+
+    except Exception:
+        raise HTTPException(
+            status_code=404,
+            detail="Email not found or could not be retrieved."
+        )
+
+    payload = message.get("payload", {})
+    headers = payload.get("headers", [])
+
+    email_data = {
+        "id": message_id,
+        "from": "",
+        "to": "",
+        "subject": "",
+        "date": "",
+        "body": "\n".join(extract_gmail_body(payload)),
+        "snippet": message.get("snippet", "")
+    }
+
+    for header in headers:
+        name = header.get("name", "").lower()
+
+        if name in email_data:
+            email_data[name] = header.get("value", "")
+
+    return email_data
 
 @app.get("/auth/google")
 async def auth_google(request: Request):
