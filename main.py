@@ -676,9 +676,15 @@ async def gmail_callback(request: Request, state: str = None):
 
     flow.code_verifier = request.session.get("gmail_code_verifier")
 
-    flow.fetch_token(
-        authorization_response=str(request.url)
+    code = request.query_params.get("code")
+
+if not code:
+    raise HTTPException(
+        status_code=400,
+        detail="Google did not return an authorization code."
     )
+
+flow.fetch_token(code=code)
 
     save_gmail_credentials(flow.credentials)
 
