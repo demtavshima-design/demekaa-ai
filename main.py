@@ -630,6 +630,7 @@ async def gmail_connect(request: Request):
             }
         },
         scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        autogenerate_code_verifier=True,
         redirect_uri=redirect_uri
     )
 
@@ -671,6 +672,7 @@ async def gmail_callback(request: Request, state: str = None):
             }
         },
         scopes=["https://www.googleapis.com/auth/gmail.readonly"],
+        autogenerate_code_verifier=True,
         state=saved_state,
         redirect_uri=redirect_uri
     )
