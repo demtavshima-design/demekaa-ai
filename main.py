@@ -2449,6 +2449,20 @@ def chat_page():
 <div class="container" id="meeting-assistant">
     <h2>Meeting Assistant</h2>
     <p>Upload a meeting transcript to generate a structured meeting report.</p>
+    
+<!-- READ AI MEETINGS -->
+<div style="margin: 20px 0; padding: 18px; border: 1px solid #ddd; border-radius: 10px;">
+    <h3>Read AI Meetings</h3>
+    <p>Load your recorded Google Meet and Zoom meetings from Read AI.</p>
+
+    <button type="button" onclick="loadReadAIMeetings()">
+        Load Read AI Meetings
+    </button>
+
+    <div id="read-ai-status" style="margin-top: 12px;"></div>
+    <div id="read-ai-meetings-list" style="margin-top: 15px;"></div>
+</div>
+
 
     <label for="meeting-file">Choose meeting transcript:</label>
     <input
@@ -2905,6 +2919,115 @@ async function analyzeMeeting() {
         button.textContent = "Analyse Meeting";
     }
 }
+
+
+async function loadReadAIMeetings() {
+    const status = document.getElementById("read-ai-status");
+    const list = document.getElementById("read-ai-meetings-list");
+
+    status.textContent = "Loading your Read AI meetings...";
+    list.innerHTML = "";
+
+    try {
+        const response = await fetch("/read-ai/meetings?limit=10");
+
+        if (!response.ok) {
+            throw new Error("Could not load Read AI meetings. Please check your connection.");
+        }
+
+        const result = await response.json();
+        const meetings = result.data || [];
+
+        if (meetings.length === 0) {
+            status.textContent = "No meetings found in your Read AI account.";
+            return;
+        }
+
+        status.textContent = meetings.length + " meeting(s) loaded.";
+
+        meetings.forEach(meeting => {
+            const card = document.createElement("div");
+            card.style.cssText = "padding:15px; margin-bottom:12px; border:1px solid #ddd; border-radius:8px;";
+
+            const date = meeting.start_time_ms
+                ? new Date(meeting.start_time_ms).toLocaleString()
+                : "Date unavailable";
+
+            const participants = (meeting.participants || [])
+                .filter(person => person.name)
+                .map(person => person.name);
+
+            const title = document.createElement("h4");
+            title.textContent = meeting.title || "Untitled meeting";
+
+            const details = document.createElement("p");
+            details.textContent =
+                "Date: " + date +
+                " | Platform: " + (meeting.platform || "Unknown") +
+                " | Participants: " + participants.length;
+
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "Import & Analyse";
+            button.onclick = () => importReadAIMeeting(meeting.id);
+
+            card.appendChild(title);
+            card.appendChild(details);
+            card.appendChild(button);
+
+            list.appendChild(card);
+        });
+
+    } catch (error) {
+        status.textContent = "Error: " + error.message;
+    }
+}
+
+
+async function importReadAIMeeting(meetingId) {
+    const status = document.getElementById("read-ai-status");
+
+    status.textContent = "Importing meeting transcript...";
+
+    try {
+        const response = await fetch(
+            "/read-ai/meetings/" + encodeURIComponent(meetingId)
+        );
+
+        if (!response.ok) {
+            throw new Error("Could not retrieve meeting details.");
+        }
+
+        const meeting = await response.json();
+        const transcriptText = meeting.transcript?.text;
+
+        if (!transcriptText || !transcriptText.trim()) {
+            throw new Error("No transcript is available for this meeting.");
+        }
+
+        const transcriptFile = new File(
+            [transcriptText],
+            "read-ai-meeting-transcript.txt",
+            { type: "text/plain" }
+        );
+
+        const fileInput = document.getElementById("meeting-file");
+        const transfer = new DataTransfer();
+
+        transfer.items.add(transcriptFile);
+        fileInput.files = transfer.files;
+
+        status.textContent = "Transcript imported. Starting analysis...";
+
+        await analyzeMeeting();
+
+        status.textContent = "Read AI meeting analysis completed.";
+
+    } catch (error) {
+        status.textContent = "Import error: " + error.message;
+    }
+}
+
 
                         document.getElementById("message").addEventListener("keydown", function(event) {
                 if (event.key === "Enter" && !event.shiftKey) {
