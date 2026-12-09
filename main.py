@@ -4358,13 +4358,12 @@ async function extractGmailMeeting(messageId, card) {
             const details = document.createElement("p");
             details.textContent =
                 "Title: " + (meeting.title || "Not specified") +
-                "\nDate: " + (meeting.date || "Not specified") +
-                "\nStart: " + (meeting.start_time || "Not specified") +
-                "\nEnd: " + (meeting.end_time || "Not specified") +
-                "\nTimezone: " + (meeting.timezone || "Not specified") +
-                "\nPlatform: " + (meeting.platform || "Not specified") +
-                "\nMeeting link: " + (meeting.meeting_link || "Not provided");
-
+                "\\nDate: " + (meeting.date || "Not specified") +
+                "\\nStart: " + (meeting.start_time || "Not specified") +
+                "\\nEnd: " + (meeting.end_time || "Not specified") +
+                "\\nTimezone: " + (meeting.timezone || "Not specified") +
+                "\\nPlatform: " + (meeting.platform || "Not specified") +
+                "\\nMeeting link: " + (meeting.meeting_link || "Not provided");
             details.style.whiteSpace = "pre-wrap";
 
             meetingCard.appendChild(details);
