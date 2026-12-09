@@ -4,6 +4,8 @@ import json
 import uuid
 import tempfile
 import gzip
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from urllib.request import urlopen
 from urllib.request import Request as URLRequest
 import base64
@@ -1436,6 +1438,131 @@ async def get_calendar_events():
         "events": events
     }
 
+
+@app.post("/calendar/create-event")
+async def create_calendar_event(request: CalendarEventRequest):
+    credentials = get_calendar_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Google Calendar is not connected."
+        )
+
+    try:
+        meeting_timezone = ZoneInfo(request.timezone)
+
+        start_dt = datetime.fromisoformat(
+            request.start_datetime.replace("Z", "+00:00")
+        )
+        end_dt = datetime.fromisoformat(
+            request.end_datetime.replace("Z", "+00:00")
+        )
+
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=meeting_timezone)
+        else:
+            start_dt = start_dt.astimezone(meeting_timezone)
+
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=meeting_timezone)
+        else:
+            end_dt = end_dt.astimezone(meeting_timezone)
+
+        if end_dt <= start_dt:
+            raise HTTPException(
+                status_code=400,
+                detail="Meeting end time must be after start time."
+            )
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid meeting date, time, or timezone."
+        )
+
+    service = build(
+        "calendar",
+        "v3",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    try:
+        existing = service.events().list(
+            calendarId="primary",
+            timeMin=(start_dt - timedelta(minutes=2)).isoformat(),
+            timeMax=(start_dt + timedelta(minutes=2)).isoformat(),
+            singleEvents=True,
+            maxResults=50
+        ).execute()
+
+        for event in existing.get("items", []):
+            existing_title = event.get("summary", "").strip().lower()
+
+            existing_start = (
+                event.get("start", {}).get("dateTime")
+            )
+
+            if existing_start:
+                existing_start_dt = datetime.fromisoformat(
+                    existing_start.replace("Z", "+00:00")
+                )
+
+                if (
+                    existing_title == request.title.strip().lower()
+                    and abs(
+                        (existing_start_dt - start_dt).total_seconds()
+                    ) <= 60
+                ):
+                    return {
+                        "status": "already_exists",
+                        "message": "A matching calendar event already exists.",
+                        "event_id": event.get("id"),
+                        "title": event.get("summary")
+                    }
+
+        event_body = {
+            "summary": request.title.strip(),
+            "start": {
+                "dateTime": start_dt.isoformat(),
+                "timeZone": request.timezone
+            },
+            "end": {
+                "dateTime": end_dt.isoformat(),
+                "timeZone": request.timezone
+            }
+        }
+
+        if request.meeting_link.strip():
+            event_body["description"] = (
+                "Meeting link: " + request.meeting_link.strip()
+            )
+
+        created_event = service.events().insert(
+            calendarId="primary",
+            body=event_body
+        ).execute()
+
+        return {
+            "status": "created",
+            "message": "Meeting added to Google Calendar.",
+            "event_id": created_event.get("id"),
+            "title": created_event.get("summary"),
+            "start": created_event.get("start", {}).get("dateTime"),
+            "end": created_event.get("end", {}).get("dateTime")
+        }
+
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not create calendar event: {str(error)}"
+        )
+
 @app.get("/meeting/google/records")
 async def get_google_meeting_records():
     credentials = get_google_credentials()
@@ -1847,6 +1974,13 @@ class CompleteUploadRequest(BaseModel):
     path: str
     filename: str
     extension: str
+
+class CalendarEventRequest(BaseModel):
+    title: str
+    start_datetime: str
+    end_datetime: str
+    timezone: str
+    meeting_link: str = ""
 
 @app.post("/read-ai/connect")
 def connect_read_ai(request: ReadAITokenRequest):
