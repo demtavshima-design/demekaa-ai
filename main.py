@@ -886,6 +886,74 @@ async def gmail_message(message_id: str):
     return email_data
 
 
+@app.get("/gmail/meeting-invitations")
+async def gmail_meeting_invitations(max_results: int = 20):
+    credentials = get_gmail_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Connect your Gmail account first."
+        )
+
+    if max_results < 1 or max_results > 50:
+        raise HTTPException(
+            status_code=400,
+            detail="max_results must be between 1 and 50."
+        )
+
+    service = build(
+        "gmail",
+        "v1",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    query = (
+        "in:anywhere "
+        "{invitation invite meeting \"Google Meet\" "
+        "\"Microsoft Teams\" \"Zoom\"}"
+    )
+
+    results = service.users().messages().list(
+        userId="me",
+        q=query,
+        maxResults=max_results
+    ).execute()
+
+    invitations = []
+
+    for message in results.get("messages", []):
+        details = service.users().messages().get(
+            userId="me",
+            id=message["id"],
+            format="metadata",
+            metadataHeaders=["From", "Subject", "Date"]
+        ).execute()
+
+        headers = details.get("payload", {}).get("headers", [])
+
+        email_data = {
+            "id": message["id"],
+            "from": "",
+            "subject": "",
+            "date": "",
+            "snippet": details.get("snippet", "")
+        }
+
+        for header in headers:
+            name = header.get("name", "").lower()
+
+            if name in email_data:
+                email_data[name] = header.get("value", "")
+
+        invitations.append(email_data)
+
+    return {
+        "count": len(invitations),
+        "invitations": invitations
+    }
+
 
 @app.get("/gmail/summarise/{message_id}")
 async def summarise_gmail_message(message_id: str):
