@@ -178,93 +178,6 @@ def get_calendar_credentials():
         save_calendar_credentials(credentials)
 
     return credentials
-
-def save_calendar_credentials(credentials):
-    credentials_data = json.loads(credentials.to_json())
-
-    supabase = get_supabase()
-
-    supabase.table("calendar_oauth_tokens").upsert(
-        {
-            "id": 1,
-            "credentials": credentials_data
-        },
-        on_conflict="id"
-    ).execute()
-
-
-def get_calendar_credentials():
-    supabase = get_supabase()
-
-    result = (
-        supabase.table("calendar_oauth_tokens")
-        .select("credentials")
-        .eq("id", 1)
-        .execute()
-    )
-
-    if not result.data:
-        return None
-
-    credentials = Credentials.from_authorized_user_info(
-        result.data[0]["credentials"],
-        scopes=[
-            "https://www.googleapis.com/auth/calendar.events.owned"
-        ]
-    )
-
-    if credentials.expired:
-        if not credentials.refresh_token:
-            return None
-
-        credentials.refresh(GoogleAuthRequest())
-        save_calendar_credentials(credentials)
-
-    return credentials
-    
-def save_calendar_credentials(credentials):
-    credentials_data = json.loads(credentials.to_json())
-
-    supabase = get_supabase()
-
-    supabase.table("calendar_oauth_tokens").upsert(
-        {
-            "id": 1,
-            "credentials": credentials_data
-        },
-        on_conflict="id"
-    ).execute()
-
-
-def get_calendar_credentials():
-    supabase = get_supabase()
-
-    result = (
-        supabase.table("calendar_oauth_tokens")
-        .select("credentials")
-        .eq("id", 1)
-        .execute()
-    )
-
-    if not result.data:
-        return None
-
-    credentials = Credentials.from_authorized_user_info(
-        result.data[0]["credentials"],
-        scopes=[
-            "https://www.googleapis.com/auth/calendar.events.owned"
-        ]
-    )
-
-    if credentials.expired:
-        if not credentials.refresh_token:
-            return None
-
-        credentials.refresh(GoogleAuthRequest())
-        save_calendar_credentials(credentials)
-
-    return credentials
-
     
 def save_read_ai_credentials(credentials):
     saved_credentials = dict(credentials)
@@ -1265,10 +1178,16 @@ async def get_calendar_events():
 
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
+    future_limit = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ",
+        time.gmtime(time.time() + (30 * 24 * 60 * 60))
+    )
+
     result = service.events().list(
         calendarId="primary",
         timeMin=now,
-        maxResults=20,
+        timeMax=future_limit,
+        maxResults=50,
         singleEvents=True,
         orderBy="startTime"
     ).execute()
@@ -1283,7 +1202,17 @@ async def get_calendar_events():
                      or event.get("start", {}).get("date"),
             "end": event.get("end", {}).get("dateTime")
                    or event.get("end", {}).get("date"),
-            "meet_link": event.get("hangoutLink")
+                       "meet_link": (
+                event.get("hangoutLink")
+                or next(
+                    (
+                        point.get("uri")
+                        for point in event.get("conferenceData", {}).get("entryPoints", [])
+                        if point.get("entryPointType") == "video"
+                    ),
+                    None
+                )
+            )
         })
 
     return {
