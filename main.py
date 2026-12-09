@@ -4153,12 +4153,11 @@ MEETING TRANSCRIPT:
 {transcript}
 """
 
-         result = client.models.generate_content(
+        result = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt
         )
         response_text = (result.text or "").strip()
-
         if not response_text:
             raise HTTPException(
                 status_code=502,
