@@ -1246,6 +1246,51 @@ async def calendar_status():
         "message": "Google Calendar is connected successfully."
     }
 
+@app.get("/calendar/events")
+async def get_calendar_events():
+    credentials = get_calendar_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Google Calendar is not connected."
+        )
+
+    service = build(
+        "calendar",
+        "v3",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    result = service.events().list(
+        calendarId="primary",
+        timeMin=now,
+        maxResults=20,
+        singleEvents=True,
+        orderBy="startTime"
+    ).execute()
+
+    events = []
+
+    for event in result.get("items", []):
+        events.append({
+            "id": event.get("id"),
+            "title": event.get("summary", "Untitled meeting"),
+            "start": event.get("start", {}).get("dateTime")
+                     or event.get("start", {}).get("date"),
+            "end": event.get("end", {}).get("dateTime")
+                   or event.get("end", {}).get("date"),
+            "meet_link": event.get("hangoutLink")
+        })
+
+    return {
+        "count": len(events),
+        "events": events
+    }
+
 @app.get("/meeting/google/records")
 async def get_google_meeting_records():
     credentials = get_google_credentials()
