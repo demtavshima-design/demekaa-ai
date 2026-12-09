@@ -1437,7 +1437,13 @@ async def get_calendar_events():
         "count": len(events),
         "events": events
     }
-
+    
+class CalendarEventRequest(BaseModel):
+    title: str
+    start_datetime: str
+    end_datetime: str
+    timezone: str
+    meeting_link: str = ""
 
 @app.post("/calendar/create-event")
 async def create_calendar_event(request: CalendarEventRequest):
@@ -1974,13 +1980,6 @@ class CompleteUploadRequest(BaseModel):
     path: str
     filename: str
     extension: str
-
-class CalendarEventRequest(BaseModel):
-    title: str
-    start_datetime: str
-    end_datetime: str
-    timezone: str
-    meeting_link: str = ""
 
 @app.post("/read-ai/connect")
 def connect_read_ai(request: ReadAITokenRequest):
