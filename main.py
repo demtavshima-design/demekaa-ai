@@ -953,7 +953,156 @@ async def gmail_meeting_invitations(max_results: int = 20):
         "count": len(invitations),
         "invitations": invitations
     }
+    
+@app.get("/gmail/extract-meetings/{message_id}")
+async def gmail_extract_meetings(message_id: str):
+    credentials = get_gmail_credentials()
 
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Connect your Gmail account first."
+        )
+
+    try:
+        service = build(
+            "gmail",
+            "v1",
+            credentials=credentials,
+            cache_discovery=False
+        )
+
+        message = service.users().messages().get(
+            userId="me",
+            id=message_id,
+            format="full"
+        ).execute()
+
+        payload = message.get("payload", {})
+        body_parts = extract_gmail_body(payload)
+        email_body = "\n".join(body_parts)
+
+        headers = payload.get("headers", [])
+        email_date = ""
+        email_subject = ""
+
+        for header in headers:
+            name = header.get("name", "").lower()
+
+            if name == "date":
+                email_date = header.get("value", "")
+
+            elif name == "subject":
+                email_subject = header.get("value", "")
+
+        if not email_body.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="No readable email body was found."
+            )
+
+        client = genai.Client(
+            api_key=os.environ["GEMINI_API_KEY"]
+        )
+
+        prompt = f"""
+You are Demekaa AI Meeting Assistant.
+
+Extract all actual scheduled meetings or sessions from this email.
+
+EMAIL SUBJECT:
+{email_subject}
+
+EMAIL DATE:
+{email_date}
+
+EMAIL BODY:
+{email_body}
+
+Return ONLY valid JSON using this structure:
+
+{{
+    "meetings": [
+        {{
+            "title": "",
+            "date": "",
+            "start_time": "",
+            "end_time": null,
+            "timezone": "",
+            "meeting_link": null,
+            "platform": null
+        }}
+    ]
+}}
+
+Rules:
+- Extract every distinct scheduled meeting or session.
+- Use the actual meeting date, not the email sending date.
+- Do not mistake general event announcements or past events for upcoming meetings.
+- Preserve the date and time stated in the email.
+- Do not convert time zones.
+- If the timezone is not stated, use "Not specified".
+- If the end time is missing, use null.
+- If there is no meeting link, use null.
+- Do not invent dates, times, titles or links.
+- If no scheduled meeting is found, return an empty meetings list.
+- If one programme spans multiple days, preserve the dates as stated.
+"""
+
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt
+        )
+
+        response_text = (result.text or "").strip()
+
+        if not response_text:
+            raise HTTPException(
+                status_code=502,
+                detail="The AI returned an empty response."
+            )
+
+        if response_text.startswith("```"):
+            response_text = response_text.replace(
+                "```json", "", 1
+            )
+            response_text = response_text.replace(
+                "```", ""
+            ).strip()
+
+        start = response_text.find("{")
+        end = response_text.rfind("}")
+
+        if start == -1 or end == -1:
+            raise HTTPException(
+                status_code=502,
+                detail="The AI did not return valid meeting data."
+            )
+
+        extracted = json.loads(
+            response_text[start:end + 1]
+        )
+
+        return {
+            "message": "Meeting details extracted successfully.",
+            "email_subject": email_subject,
+            "meetings": extracted.get("meetings", [])
+        }
+
+    except HTTPException:
+        raise
+
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=502,
+            detail="The AI returned meeting data that could not be read."
+        )
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Meeting extraction failed: {str(error)}"
+        )
 
 @app.get("/gmail/summarise/{message_id}")
 async def summarise_gmail_message(message_id: str):
