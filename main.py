@@ -1105,6 +1105,135 @@ Rules:
             detail=f"Meeting extraction failed: {str(error)}"
         )
 
+
+
+@app.post("/calendar/check-event")
+async def check_calendar_event(request: CalendarEventRequest):
+    credentials = get_calendar_credentials()
+
+    if not credentials:
+        raise HTTPException(
+            status_code=401,
+            detail="Google Calendar is not connected."
+        )
+
+    try:
+        meeting_timezone = ZoneInfo(request.timezone)
+
+        start_dt = datetime.fromisoformat(
+            request.start_datetime.replace("Z", "+00:00")
+        )
+        end_dt = datetime.fromisoformat(
+            request.end_datetime.replace("Z", "+00:00")
+        )
+
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=meeting_timezone)
+        else:
+            start_dt = start_dt.astimezone(meeting_timezone)
+
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=meeting_timezone)
+        else:
+            end_dt = end_dt.astimezone(meeting_timezone)
+
+        if end_dt <= start_dt:
+            raise HTTPException(
+                status_code=400,
+                detail="Meeting end time must be after start time."
+            )
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid meeting date, time, or timezone."
+        )
+
+    try:
+        service = build(
+            "calendar",
+            "v3",
+            credentials=credentials,
+            cache_discovery=False
+        )
+
+        existing = service.events().list(
+            calendarId="primary",
+            timeMin=start_dt.isoformat(),
+            timeMax=end_dt.isoformat(),
+            singleEvents=True,
+            maxResults=100,
+            orderBy="startTime"
+        ).execute()
+
+        conflicts = []
+
+        for event in existing.get("items", []):
+            event_start = event.get("start", {})
+            event_end = event.get("end", {})
+
+            existing_start_value = (
+                event_start.get("dateTime")
+                or event_start.get("date")
+            )
+            existing_end_value = (
+                event_end.get("dateTime")
+                or event_end.get("date")
+            )
+
+            if not existing_start_value or not existing_end_value:
+                continue
+
+            existing_start = datetime.fromisoformat(
+                existing_start_value.replace("Z", "+00:00")
+            )
+            existing_end = datetime.fromisoformat(
+                existing_end_value.replace("Z", "+00:00")
+            )
+
+            if existing_start.tzinfo is None:
+                existing_start = existing_start.replace(
+                    tzinfo=meeting_timezone
+                )
+
+            if existing_end.tzinfo is None:
+                existing_end = existing_end.replace(
+                    tzinfo=meeting_timezone
+                )
+
+            if (
+                existing_start < end_dt
+                and existing_end > start_dt
+            ):
+                conflicts.append({
+                    "title": event.get("summary", "Untitled event"),
+                    "start": existing_start_value,
+                    "end": existing_end_value,
+                    "event_id": event.get("id")
+                })
+
+        if conflicts:
+            return {
+                "status": "possible_conflict",
+                "message": "An existing calendar event overlaps with this meeting. Review before creating it.",
+                "proposed_meeting": request.title,
+                "conflicts": conflicts
+            }
+
+        return {
+            "status": "no_conflict",
+            "message": "No overlapping calendar events were found.",
+            "proposed_meeting": request.title
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Calendar conflict check failed: {str(error)}"
+        )
+
 @app.get("/gmail/summarise/{message_id}")
 async def summarise_gmail_message(message_id: str):
     credentials = get_gmail_credentials()
