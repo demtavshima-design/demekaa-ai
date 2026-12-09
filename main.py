@@ -140,7 +140,88 @@ def get_gmail_credentials():
 
     return credentials
 
+def save_calendar_credentials(credentials):
+    credentials_data = json.loads(credentials.to_json())
 
+    supabase = get_supabase()
+    supabase.table("calendar_oauth_tokens").upsert(
+        {"id": 1, "credentials": credentials_data},
+        on_conflict="id"
+    ).execute()
+
+
+def get_calendar_credentials():
+    supabase = get_supabase()
+
+    result = (
+        supabase.table("calendar_oauth_tokens")
+        .select("credentials")
+        .eq("id", 1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    credentials = Credentials.from_authorized_user_info(
+        result.data[0]["credentials"],
+        scopes=[
+            "https://www.googleapis.com/auth/calendar.events.owned"
+        ]
+    )
+
+    if credentials.expired:
+        if not credentials.refresh_token:
+            return None
+
+        credentials.refresh(GoogleAuthRequest())
+        save_calendar_credentials(credentials)
+
+    return credentials
+
+def save_calendar_credentials(credentials):
+    credentials_data = json.loads(credentials.to_json())
+
+    supabase = get_supabase()
+
+    supabase.table("calendar_oauth_tokens").upsert(
+        {
+            "id": 1,
+            "credentials": credentials_data
+        },
+        on_conflict="id"
+    ).execute()
+
+
+def get_calendar_credentials():
+    supabase = get_supabase()
+
+    result = (
+        supabase.table("calendar_oauth_tokens")
+        .select("credentials")
+        .eq("id", 1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    credentials = Credentials.from_authorized_user_info(
+        result.data[0]["credentials"],
+        scopes=[
+            "https://www.googleapis.com/auth/calendar.events.owned"
+        ]
+    )
+
+    if credentials.expired:
+        if not credentials.refresh_token:
+            return None
+
+        credentials.refresh(GoogleAuthRequest())
+        save_calendar_credentials(credentials)
+
+    return credentials
+    
 def save_calendar_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
@@ -1058,6 +1139,112 @@ async def auth_google_callback(request: Request):
     return HTMLResponse(
         "Google Meet connected successfully. You can close this page and return to Demekaa AI."
     )
+
+@app.get("/calendar/connect")
+async def calendar_connect(request: Request):
+    client_id = os.getenv("CALENDAR_GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("CALENDAR_GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv("CALENDAR_GOOGLE_REDIRECT_URI")
+
+    if not client_id or not client_secret or not redirect_uri:
+        raise HTTPException(
+            status_code=500,
+            detail="Calendar OAuth environment variables are missing."
+        )
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [redirect_uri]
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/calendar.events.owned"
+        ],
+        autogenerate_code_verifier=True,
+        redirect_uri=redirect_uri
+    )
+
+    authorization_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="false",
+        prompt="consent"
+    )
+
+    request.session["calendar_oauth_state"] = state
+    request.session["calendar_code_verifier"] = flow.code_verifier
+
+    return RedirectResponse(authorization_url)
+
+@app.get("/calendar/callback")
+async def calendar_callback(request: Request, state: str = None):
+    saved_state = request.session.get("calendar_oauth_state")
+
+    if not saved_state or state != saved_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Calendar authorization state."
+        )
+
+    client_id = os.getenv("CALENDAR_GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("CALENDAR_GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv("CALENDAR_GOOGLE_REDIRECT_URI")
+
+    flow = Flow.from_client_config(
+        {
+            "web": {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": [redirect_uri]
+            }
+        },
+        scopes=[
+            "https://www.googleapis.com/auth/calendar.events.owned"
+        ],
+        autogenerate_code_verifier=True,
+        state=saved_state,
+        redirect_uri=redirect_uri
+    )
+
+    flow.code_verifier = request.session.get("calendar_code_verifier")
+
+    code = request.query_params.get("code")
+    if not code:
+        raise HTTPException(
+            status_code=400,
+            detail="Google did not return a Calendar authorization code."
+        )
+
+    flow.fetch_token(code=code)
+    save_calendar_credentials(flow.credentials)
+
+    request.session.pop("calendar_oauth_state", None)
+    request.session.pop("calendar_code_verifier", None)
+
+    return HTMLResponse(
+        "Google Calendar connected successfully. You can return to Demekaa AI."
+    )
+
+@app.get("/calendar/status")
+async def calendar_status():
+    credentials = get_calendar_credentials()
+
+    if not credentials:
+        return {
+            "connected": False,
+            "message": "Google Calendar is not connected."
+        }
+
+    return {
+        "connected": True,
+        "message": "Google Calendar is connected successfully."
+    }
 
 @app.get("/meeting/google/records")
 async def get_google_meeting_records():
