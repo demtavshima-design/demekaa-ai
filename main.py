@@ -141,6 +141,50 @@ def get_gmail_credentials():
     return credentials
 
 
+def save_calendar_credentials(credentials):
+    credentials_data = json.loads(credentials.to_json())
+
+    supabase = get_supabase()
+
+    supabase.table("calendar_oauth_tokens").upsert(
+        {
+            "id": 1,
+            "credentials": credentials_data
+        },
+        on_conflict="id"
+    ).execute()
+
+
+def get_calendar_credentials():
+    supabase = get_supabase()
+
+    result = (
+        supabase.table("calendar_oauth_tokens")
+        .select("credentials")
+        .eq("id", 1)
+        .execute()
+    )
+
+    if not result.data:
+        return None
+
+    credentials = Credentials.from_authorized_user_info(
+        result.data[0]["credentials"],
+        scopes=[
+            "https://www.googleapis.com/auth/calendar.events.owned"
+        ]
+    )
+
+    if credentials.expired:
+        if not credentials.refresh_token:
+            return None
+
+        credentials.refresh(GoogleAuthRequest())
+        save_calendar_credentials(credentials)
+
+    return credentials
+
+    
 def save_read_ai_credentials(credentials):
     saved_credentials = dict(credentials)
     expires_in = int(saved_credentials.get("expires_in", 600))
