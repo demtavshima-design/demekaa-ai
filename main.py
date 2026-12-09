@@ -3547,6 +3547,18 @@ def chat_page():
   <div id="gmail-email-view"></div>
 
   <div id="gmail-analysis" style="margin-top: 15px;"></div>
+  
+<hr>
+
+<h3>Meeting Invitations</h3>
+<p>Find scheduled meetings in your Gmail and check them against your calendar.</p>
+
+<button type="button" onclick="loadMeetingInvitations()">
+    Find Meeting Invitations
+</button>
+
+<div id="gmail-meeting-invitations" style="margin-top: 15px;"></div>
+
 
 </div>
 
@@ -4256,6 +4268,115 @@ async function summariseGmailEmail(messageId) {
         analysis.innerHTML = escapeGmailHtml(error.message);
     }
 }
+
+
+async function loadMeetingInvitations() {
+    const container = document.getElementById("gmail-meeting-invitations");
+
+    container.textContent = "Searching Gmail for meeting invitations...";
+
+    try {
+        const response = await fetch("/gmail/meeting-invitations?max_results=20");
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Could not load meeting invitations.");
+        }
+
+        if (!data.invitations || data.invitations.length === 0) {
+            container.textContent = "No meeting invitations found.";
+            return;
+        }
+
+        container.innerHTML = "";
+
+        data.invitations.forEach(email => {
+            const card = document.createElement("div");
+            card.style.cssText = "border:1px solid #ccc; padding:14px; margin:12px 0; border-radius:8px;";
+
+            const title = document.createElement("h4");
+            title.textContent = email.subject || "Untitled email";
+
+            const sender = document.createElement("p");
+            sender.textContent = "From: " + (email.from || "Unknown");
+
+            const date = document.createElement("p");
+            date.textContent = "Email date: " + (email.date || "Unknown");
+
+            const snippet = document.createElement("p");
+            snippet.textContent = email.snippet || "";
+
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "Extract Meeting Details";
+            button.onclick = () => extractGmailMeeting(email.id, card);
+
+            card.appendChild(title);
+            card.appendChild(sender);
+            card.appendChild(date);
+            card.appendChild(snippet);
+            card.appendChild(button);
+
+            container.appendChild(card);
+        });
+
+    } catch (error) {
+        container.textContent = "Error: " + error.message;
+    }
+}
+
+
+async function extractGmailMeeting(messageId, card) {
+    const resultBox = document.createElement("div");
+    resultBox.style.cssText = "margin-top:12px; padding:10px; background:#f4f6f8; border-radius:8px;";
+
+    resultBox.textContent = "Extracting meeting details with AI...";
+    card.appendChild(resultBox);
+
+    try {
+        const response = await fetch(
+            "/gmail/extract-meetings/" + encodeURIComponent(messageId)
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.detail || "Meeting extraction failed.");
+        }
+
+        if (!data.meetings || data.meetings.length === 0) {
+            resultBox.textContent = "No scheduled meetings were found in this email.";
+            return;
+        }
+
+        resultBox.innerHTML = "";
+
+        data.meetings.forEach(meeting => {
+            const meetingCard = document.createElement("div");
+            meetingCard.style.cssText = "border-top:1px solid #ccc; padding:10px 0;";
+
+            const details = document.createElement("p");
+            details.textContent =
+                "Title: " + (meeting.title || "Not specified") +
+                "\nDate: " + (meeting.date || "Not specified") +
+                "\nStart: " + (meeting.start_time || "Not specified") +
+                "\nEnd: " + (meeting.end_time || "Not specified") +
+                "\nTimezone: " + (meeting.timezone || "Not specified") +
+                "\nPlatform: " + (meeting.platform || "Not specified") +
+                "\nMeeting link: " + (meeting.meeting_link || "Not provided");
+
+            details.style.whiteSpace = "pre-wrap";
+
+            meetingCard.appendChild(details);
+            resultBox.appendChild(meetingCard);
+        });
+
+    } catch (error) {
+        resultBox.textContent = "Extraction error: " + error.message;
+    }
+}
+
+
         </script>
     </body>
     </html>
@@ -4320,7 +4441,6 @@ def extract_meeting_text(file_bytes, extension):
         return text
 
     return ""
-
 
 @app.post("/meeting/analyze")
 async def analyze_meeting(file: UploadFile = File(...)):
