@@ -1048,11 +1048,11 @@ Rules:
 - If no scheduled meeting is found, return an empty meetings list.
 - If one programme spans multiple days, preserve the dates as stated.
 """
-
-                      result = client.models.generate_content(
+        result = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt
         )
+
         response_text = (result.text or "").strip()
 
         if not response_text:
