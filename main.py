@@ -1049,11 +1049,28 @@ Rules:
 - If one programme spans multiple days, preserve the dates as stated.
 """
 
-        result = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=prompt
-        )
+              result = None
 
+      for attempt in range(3):
+          try:
+              result = client.models.generate_content(
+                  model="gemini-3.5-flash-lite",
+                  contents=prompt
+              )
+              break
+
+          except Exception as error:
+              error_message = str(error).upper()
+
+              temporary_error = (
+                  "503" in error_message
+                  or "UNAVAILABLE" in error_message
+              )
+
+              if not temporary_error or attempt == 2:
+                  raise
+
+              time.sleep(2 ** (attempt + 1))
         response_text = (result.text or "").strip()
 
         if not response_text:
