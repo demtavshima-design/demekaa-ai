@@ -1105,7 +1105,12 @@ Rules:
             detail=f"Meeting extraction failed: {str(error)}"
         )
 
-
+class CalendarEventRequest(BaseModel):
+    title: str
+    start_datetime: str
+    end_datetime: str
+    timezone: str
+    meeting_link: str = ""
 
 @app.post("/calendar/check-event")
 async def check_calendar_event(request: CalendarEventRequest):
@@ -1566,13 +1571,6 @@ async def get_calendar_events():
         "count": len(events),
         "events": events
     }
-    
-class CalendarEventRequest(BaseModel):
-    title: str
-    start_datetime: str
-    end_datetime: str
-    timezone: str
-    meeting_link: str = ""
 
 @app.post("/calendar/create-event")
 async def create_calendar_event(request: CalendarEventRequest):
