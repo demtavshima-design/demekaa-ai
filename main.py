@@ -4380,7 +4380,16 @@ async function extractGmailMeeting(messageId, card) {
     }
 }
 
-
+if ("serviceWorker" in navigator) {
+    window.addEventListener("load", async () => {
+        try {
+            await navigator.serviceWorker.register("/static/sw.js");
+            console.log("Demekaa AI service worker registered.");
+        } catch (error) {
+            console.error("Service worker registration failed:", error);
+        }
+    });
+}
         </script>
     </body>
     </html>
