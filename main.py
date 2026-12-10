@@ -19,6 +19,7 @@ from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
 from fastapi.responses import RedirectResponse
 from google_auth_oauthlib.flow import Flow
@@ -37,6 +38,7 @@ app = FastAPI(
         "logs": False
     }
 )
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 app.add_middleware(
     SessionMiddleware,
