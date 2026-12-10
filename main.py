@@ -3408,9 +3408,12 @@ def chat_page():
     return """
     <!DOCTYPE html>
     <html>
-    <head>
-        <title>Demekaa AI Data Analyst</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+   <head>
+    <title>Demekaa AI Data Analyst</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="manifest" href="/static/manifest.json">
+    <meta name="theme-color" content="#172554">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
         <style>
             body {
                 font-family: Arial, sans-serif;
