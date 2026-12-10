@@ -4,6 +4,7 @@
   "short_name": "Demekaa AI",
   "description": "AI-powered data analysis and meeting intelligence.",
   "start_url": "/app",
+  "id": "/app",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
