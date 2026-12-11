@@ -161,6 +161,22 @@ def login(data: LoginRequest):
             detail="Login failed. Check your details or confirm your email."
         )
 
+@app.post("/auth/password-reset")
+def password_reset(data: PasswordResetRequest):
+    try:
+        supabase = get_supabase()
+        supabase.auth.reset_password_email(data.email)
+
+        return {
+            "message": "If an account exists for this email, a password-reset link will be sent."
+        }
+
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Unable to send the password-reset email. Please try again."
+        )
+
 def save_google_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
