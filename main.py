@@ -95,6 +95,14 @@ def get_current_user(request: Request):
             detail="Your login session could not be verified. Please log in again."
         )
 
+@app.get("/auth/me")
+def check_current_user(current_user=Depends(get_current_user)):
+    return {
+        "authenticated": True,
+        "user_id": current_user.id,
+        "email": current_user.email
+    }
+
 def save_google_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
@@ -2123,6 +2131,15 @@ def analyze_dataset(dataset_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
 
 class ChatRequest(BaseModel):
     dataset_id: str
