@@ -190,27 +190,29 @@ def password_reset(data: PasswordResetRequest):
             detail="Unable to send the password-reset email. Please try again."
         )
 
-def save_google_credentials(credentials):
+
+def save_google_credentials(credentials, user_id):
     credentials_data = json.loads(credentials.to_json())
 
     supabase = get_supabase()
 
     supabase.table("google_oauth_tokens").upsert(
         {
-            "id": 1,
+            "user_id": user_id,
             "credentials": credentials_data
         },
-        on_conflict="id"
+        on_conflict="user_id"
     ).execute()
 
 
-def get_google_credentials():
+def get_google_credentials(user_id):
     supabase = get_supabase()
 
     result = (
         supabase.table("google_oauth_tokens")
         .select("credentials")
-        .eq("id", 1)
+        .eq("user_id", user_id)
+        .limit(1)
         .execute()
     )
 
@@ -229,32 +231,34 @@ def get_google_credentials():
             return None
 
         credentials.refresh(GoogleAuthRequest())
-        save_google_credentials(credentials)
+        save_google_credentials(credentials, user_id)
 
     return credentials
 
 
-def save_gmail_credentials(credentials):
+
+def save_gmail_credentials(credentials, user_id):
     credentials_data = json.loads(credentials.to_json())
 
     supabase = get_supabase()
 
     supabase.table("gmail_oauth_tokens").upsert(
         {
-            "id": 1,
+            "user_id": user_id,
             "credentials": credentials_data
         },
-        on_conflict="id"
+        on_conflict="user_id"
     ).execute()
 
 
-def get_gmail_credentials():
+def get_gmail_credentials(user_id):
     supabase = get_supabase()
 
     result = (
         supabase.table("gmail_oauth_tokens")
         .select("credentials")
-        .eq("id", 1)
+        .eq("user_id", user_id)
+        .limit(1)
         .execute()
     )
 
@@ -273,27 +277,32 @@ def get_gmail_credentials():
             return None
 
         credentials.refresh(GoogleAuthRequest())
-        save_gmail_credentials(credentials)
+        save_gmail_credentials(credentials, user_id)
 
     return credentials
-
-def save_calendar_credentials(credentials):
+    
+def save_calendar_credentials(credentials, user_id):
     credentials_data = json.loads(credentials.to_json())
 
     supabase = get_supabase()
+
     supabase.table("calendar_oauth_tokens").upsert(
-        {"id": 1, "credentials": credentials_data},
-        on_conflict="id"
+        {
+            "user_id": user_id,
+            "credentials": credentials_data
+        },
+        on_conflict="user_id"
     ).execute()
 
 
-def get_calendar_credentials():
+def get_calendar_credentials(user_id):
     supabase = get_supabase()
 
     result = (
         supabase.table("calendar_oauth_tokens")
         .select("credentials")
-        .eq("id", 1)
+        .eq("user_id", user_id)
+        .limit(1)
         .execute()
     )
 
@@ -312,21 +321,23 @@ def get_calendar_credentials():
             return None
 
         credentials.refresh(GoogleAuthRequest())
-        save_calendar_credentials(credentials)
+        save_calendar_credentials(credentials, user_id)
 
     return credentials
     
-def save_read_ai_credentials(credentials):
+def save_read_ai_credentials(credentials, user_id):
     saved_credentials = dict(credentials)
     expires_in = int(saved_credentials.get("expires_in", 600))
     saved_credentials["expires_at"] = time.time() + max(expires_in - 60, 30)
 
     supabase = get_supabase()
+
     supabase.table("read_ai_oauth_tokens").upsert({
-        "id": 1,
+        "user_id": user_id,
         "credentials": saved_credentials
-    }).execute()
-    
+    }, on_conflict="user_id").execute()
+
+
 def exchange_read_ai_code(code, code_verifier):
     client_id = os.getenv("READ_AI_CLIENT_ID")
     client_secret = os.getenv("READ_AI_CLIENT_SECRET")
@@ -368,24 +379,28 @@ def exchange_read_ai_code(code, code_verifier):
             detail="Read AI token exchange failed. Please check the authorization details and try again."
         )
 
-def get_read_ai_credentials():
+
+def get_read_ai_credentials(user_id):
     supabase = get_supabase()
 
-    result = supabase.table("read_ai_oauth_tokens") \
-        .select("credentials") \
-        .eq("id", 1) \
-        .single() \
+    result = (
+        supabase.table("read_ai_oauth_tokens")
+        .select("credentials")
+        .eq("user_id", user_id)
+        .limit(1)
         .execute()
+    )
 
-    if not result.data or not result.data.get("credentials"):
+    if not result.data or not result.data[0].get("credentials"):
         raise HTTPException(
             status_code=401,
             detail="Read AI is not connected. Please connect Read AI again."
         )
 
-    return result.data["credentials"]
+    return result.data[0]["credentials"]
 
-def refresh_read_ai_credentials(credentials):
+
+def refresh_read_ai_credentials(credentials, user_id):
     client_id = os.getenv("READ_AI_CLIENT_ID")
     client_secret = os.getenv("READ_AI_CLIENT_SECRET")
     refresh_token = credentials.get("refresh_token")
@@ -426,7 +441,7 @@ def refresh_read_ai_credentials(credentials):
                 detail="Read AI did not return a new access token."
             )
 
-        save_read_ai_credentials(new_credentials)
+        save_read_ai_credentials(new_credentials, user_id)
         return new_credentials
 
     except HTTPException:
@@ -437,13 +452,14 @@ def refresh_read_ai_credentials(credentials):
             detail="Could not refresh Read AI connection. Please try again."
         )
 
-def get_read_ai_access_token():
-    credentials = get_read_ai_credentials()
+
+def get_read_ai_access_token(user_id):
+    credentials = get_read_ai_credentials(user_id)
 
     expires_at = float(credentials.get("expires_at", 0))
 
     if time.time() >= expires_at:
-        credentials = refresh_read_ai_credentials(credentials)
+        credentials = refresh_read_ai_credentials(credentials, user_id)
 
     access_token = credentials.get("access_token")
 
@@ -455,8 +471,9 @@ def get_read_ai_access_token():
 
     return access_token
 
-def read_ai_api_request(path, params=None):
-    access_token = get_read_ai_access_token()
+
+def read_ai_api_request(path, user_id, params=None):
+    access_token = get_read_ai_access_token(user_id)
 
     query_string = urlencode(params or {}, doseq=True)
     url = f"https://api.read.ai{path}"
@@ -483,8 +500,13 @@ def read_ai_api_request(path, params=None):
             detail="Could not retrieve meeting information from Read AI. Please try again."
         )
 
+
 @app.get("/read-ai/meetings")
-def get_read_ai_meetings(limit: int = 10, cursor: str = None):
+def get_read_ai_meetings(
+    limit: int = 10,
+    cursor: str = None,
+    current_user=Depends(get_current_user)
+):
     params = {
         "limit": min(max(limit, 1), 10)
     }
@@ -494,13 +516,19 @@ def get_read_ai_meetings(limit: int = 10, cursor: str = None):
 
     return read_ai_api_request(
         "/v1/meetings",
+        user_id=current_user.id,
         params=params
     )
 
+
 @app.get("/read-ai/meetings/{meeting_id}")
-def get_read_ai_meeting_details(meeting_id: str):
+def get_read_ai_meeting_details(
+    meeting_id: str,
+    current_user=Depends(get_current_user)
+):
     return read_ai_api_request(
         f"/v1/meetings/{meeting_id}",
+        user_id=current_user.id,
         params={
             "expand[]": [
                 "transcript",
@@ -510,6 +538,7 @@ def get_read_ai_meeting_details(meeting_id: str):
             ]
         }
     )
+    
 
 def download_storage_file(supabase, storage_path, filename):
     signed_result = (
@@ -787,8 +816,12 @@ def prepare_upload(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.get("/gmail/connect")
-async def gmail_connect(request: Request):
+async def gmail_connect(
+    request: Request,
+    current_user=Depends(get_current_user)
+):
     client_id = os.getenv("GMAIL_GOOGLE_CLIENT_ID")
     client_secret = os.getenv("GMAIL_GOOGLE_CLIENT_SECRET")
     redirect_uri = os.getenv("GMAIL_GOOGLE_REDIRECT_URI")
@@ -822,19 +855,26 @@ async def gmail_connect(request: Request):
 
     request.session["gmail_oauth_state"] = state
     request.session["gmail_code_verifier"] = flow.code_verifier
+    request.session["gmail_user_id"] = current_user.id
 
     return RedirectResponse(authorization_url)
-
 
 
 @app.get("/gmail/callback")
 async def gmail_callback(request: Request, state: str = None):
     saved_state = request.session.get("gmail_oauth_state")
+    user_id = request.session.get("gmail_user_id")
 
     if not saved_state or state != saved_state:
         raise HTTPException(
             status_code=400,
             detail="Invalid Gmail authorization state."
+        )
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Your login session could not be verified. Please log in again."
         )
 
     client_id = os.getenv("GMAIL_GOOGLE_CLIENT_ID")
@@ -858,7 +898,6 @@ async def gmail_callback(request: Request, state: str = None):
     )
 
     flow.code_verifier = request.session.get("gmail_code_verifier")
-    print("GMAIL PKCE VERIFIER PRESENT:", bool(flow.code_verifier))
 
     code = request.query_params.get("code")
 
@@ -870,10 +909,11 @@ async def gmail_callback(request: Request, state: str = None):
 
     flow.fetch_token(code=code)
 
-    save_gmail_credentials(flow.credentials)
+    save_gmail_credentials(flow.credentials, user_id)
 
     request.session.pop("gmail_oauth_state", None)
     request.session.pop("gmail_code_verifier", None)
+    request.session.pop("gmail_user_id", None)
 
     return HTMLResponse(
         "<h2>Gmail connected successfully.</h2>"
@@ -882,8 +922,8 @@ async def gmail_callback(request: Request, state: str = None):
 
 
 @app.get("/gmail/status")
-async def gmail_status():
-    credentials = get_gmail_credentials()
+async def gmail_status(current_user=Depends(get_current_user)):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         return {
@@ -895,6 +935,7 @@ async def gmail_status():
         "connected": True,
         "message": "Gmail is connected successfully."
     }
+
 
 def extract_gmail_body(payload):
     body_text = []
@@ -913,9 +954,14 @@ def extract_gmail_body(payload):
 
     return body_text
 
+
 @app.get("/gmail/messages")
-async def gmail_messages(q: str = "in:inbox", max_results: int = 10):
-    credentials = get_gmail_credentials()
+async def gmail_messages(
+    q: str = "in:inbox",
+    max_results: int = 10,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -976,9 +1022,13 @@ async def gmail_messages(q: str = "in:inbox", max_results: int = 10):
         "messages": messages
     }
 
+
 @app.get("/gmail/message/{message_id}")
-async def gmail_message(message_id: str):
-    credentials = get_gmail_credentials()
+async def gmail_message(
+    message_id: str,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1029,8 +1079,11 @@ async def gmail_message(message_id: str):
 
 
 @app.get("/gmail/meeting-invitations")
-async def gmail_meeting_invitations(max_results: int = 20):
-    credentials = get_gmail_credentials()
+async def gmail_meeting_invitations(
+    max_results: int = 20,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1095,10 +1148,14 @@ async def gmail_meeting_invitations(max_results: int = 20):
         "count": len(invitations),
         "invitations": invitations
     }
-    
+
+
 @app.get("/gmail/extract-meetings/{message_id}")
-async def gmail_extract_meetings(message_id: str):
-    credentials = get_gmail_credentials()
+async def gmail_extract_meetings(
+    message_id: str,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1190,6 +1247,7 @@ Rules:
 - If no scheduled meeting is found, return an empty meetings list.
 - If one programme spans multiple days, preserve the dates as stated.
 """
+
         result = client.models.generate_content(
             model="gemini-3.5-flash-lite",
             contents=prompt
@@ -1252,9 +1310,13 @@ class CalendarEventRequest(BaseModel):
     timezone: str
     meeting_link: str = ""
 
+
 @app.post("/calendar/check-event")
-async def check_calendar_event(request: CalendarEventRequest):
-    credentials = get_calendar_credentials()
+async def check_calendar_event(
+    request: CalendarEventRequest,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_calendar_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1380,8 +1442,11 @@ async def check_calendar_event(request: CalendarEventRequest):
         )
 
 @app.get("/gmail/summarise/{message_id}")
-async def summarise_gmail_message(message_id: str):
-    credentials = get_gmail_credentials()
+async def summarise_gmail_message(
+    message_id: str,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_gmail_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1477,8 +1542,12 @@ EMAIL BODY:
         )
 
 
+
 @app.get("/auth/google")
-async def auth_google(request: Request):
+async def auth_google(
+    request: Request,
+    current_user=Depends(get_current_user)
+):
     flow = Flow.from_client_config(
         {
             "web": {
@@ -1504,17 +1573,24 @@ async def auth_google(request: Request):
 
     request.session["google_oauth_state"] = state
     request.session["google_code_verifier"] = flow.code_verifier
+    request.session["google_user_id"] = current_user.id
 
     return RedirectResponse(authorization_url)
+
 
 @app.get("/auth/google/callback")
 async def auth_google_callback(request: Request):
     state = request.session.get("google_oauth_state")
+    user_id = request.session.get("google_user_id")
 
-    if not state or request.query_params.get("state") != state:
+    if (
+        not state
+        or not user_id
+        or request.query_params.get("state") != state
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Invalid Google OAuth state"
+            detail="Invalid Google OAuth state or user session."
         )
 
     flow = Flow.from_client_config(
@@ -1537,16 +1613,22 @@ async def auth_google_callback(request: Request):
     flow.redirect_uri = os.getenv("GOOGLE_REDIRECT_URI")
     flow.fetch_token(code=request.query_params.get("code"))
 
-    save_google_credentials(flow.credentials)
+    save_google_credentials(flow.credentials, user_id)
 
     request.session.pop("google_oauth_state", None)
+    request.session.pop("google_code_verifier", None)
+    request.session.pop("google_user_id", None)
 
     return HTMLResponse(
         "Google Meet connected successfully. You can close this page and return to Demekaa AI."
     )
 
+
 @app.get("/calendar/connect")
-async def calendar_connect(request: Request):
+async def calendar_connect(
+    request: Request,
+    current_user=Depends(get_current_user)
+):
     client_id = os.getenv("CALENDAR_GOOGLE_CLIENT_ID")
     client_secret = os.getenv("CALENDAR_GOOGLE_CLIENT_SECRET")
     redirect_uri = os.getenv("CALENDAR_GOOGLE_REDIRECT_URI")
@@ -1582,17 +1664,25 @@ async def calendar_connect(request: Request):
 
     request.session["calendar_oauth_state"] = state
     request.session["calendar_code_verifier"] = flow.code_verifier
+    request.session["calendar_user_id"] = current_user.id
 
     return RedirectResponse(authorization_url)
 
 @app.get("/calendar/callback")
 async def calendar_callback(request: Request, state: str = None):
     saved_state = request.session.get("calendar_oauth_state")
+    user_id = request.session.get("calendar_user_id")
 
     if not saved_state or state != saved_state:
         raise HTTPException(
             status_code=400,
             detail="Invalid Calendar authorization state."
+        )
+
+    if not user_id:
+        raise HTTPException(
+            status_code=401,
+            detail="Your login session could not be verified. Please log in again."
         )
 
     client_id = os.getenv("CALENDAR_GOOGLE_CLIENT_ID")
@@ -1620,6 +1710,7 @@ async def calendar_callback(request: Request, state: str = None):
     flow.code_verifier = request.session.get("calendar_code_verifier")
 
     code = request.query_params.get("code")
+
     if not code:
         raise HTTPException(
             status_code=400,
@@ -1627,18 +1718,20 @@ async def calendar_callback(request: Request, state: str = None):
         )
 
     flow.fetch_token(code=code)
-    save_calendar_credentials(flow.credentials)
+
+    save_calendar_credentials(flow.credentials, user_id)
 
     request.session.pop("calendar_oauth_state", None)
     request.session.pop("calendar_code_verifier", None)
+    request.session.pop("calendar_user_id", None)
 
     return HTMLResponse(
         "Google Calendar connected successfully. You can return to Demekaa AI."
     )
-
+    
 @app.get("/calendar/status")
-async def calendar_status():
-    credentials = get_calendar_credentials()
+async def calendar_status(current_user=Depends(get_current_user)):
+    credentials = get_calendar_credentials(current_user.id)
 
     if not credentials:
         return {
@@ -1651,9 +1744,10 @@ async def calendar_status():
         "message": "Google Calendar is connected successfully."
     }
 
+
 @app.get("/calendar/events")
-async def get_calendar_events():
-    credentials = get_calendar_credentials()
+async def get_calendar_events(current_user=Depends(get_current_user)):
+    credentials = get_calendar_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1694,7 +1788,7 @@ async def get_calendar_events():
                      or event.get("start", {}).get("date"),
             "end": event.get("end", {}).get("dateTime")
                    or event.get("end", {}).get("date"),
-                       "meet_link": (
+            "meet_link": (
                 event.get("hangoutLink")
                 or next(
                     (
@@ -1712,9 +1806,13 @@ async def get_calendar_events():
         "events": events
     }
 
+
 @app.post("/calendar/create-event")
-async def create_calendar_event(request: CalendarEventRequest):
-    credentials = get_calendar_credentials()
+async def create_calendar_event(
+    request: CalendarEventRequest,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_calendar_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1775,9 +1873,7 @@ async def create_calendar_event(request: CalendarEventRequest):
         for event in existing.get("items", []):
             existing_title = event.get("summary", "").strip().lower()
 
-            existing_start = (
-                event.get("start", {}).get("dateTime")
-            )
+            existing_start = event.get("start", {}).get("dateTime")
 
             if existing_start:
                 existing_start_dt = datetime.fromisoformat(
@@ -1836,9 +1932,12 @@ async def create_calendar_event(request: CalendarEventRequest):
             detail=f"Could not create calendar event: {str(error)}"
         )
 
+
 @app.get("/meeting/google/records")
-async def get_google_meeting_records():
-    credentials = get_google_credentials()
+async def get_google_meeting_records(
+    current_user=Depends(get_current_user)
+):
+    credentials = get_google_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1872,9 +1971,13 @@ async def get_google_meeting_records():
             detail=f"Could not retrieve Google Meet records: {str(e)}"
         )
 
+
 @app.get("/meeting/google/transcript")
-async def get_google_meeting_transcript(conference_record: str):
-    credentials = get_google_credentials()
+async def get_google_meeting_transcript(
+    conference_record: str,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_google_credentials(current_user.id)
 
     if not credentials:
         raise HTTPException(
@@ -1927,6 +2030,7 @@ async def get_google_meeting_transcript(conference_record: str):
                     for item in transcripts
                 ]
             }
+
         transcript = available_transcripts[-1]
         transcript_name = transcript["name"]
 
@@ -2254,8 +2358,12 @@ class CompleteUploadRequest(BaseModel):
     filename: str
     extension: str
 
+
 @app.post("/read-ai/connect")
-def connect_read_ai(request: ReadAITokenRequest):
+def connect_read_ai(
+    request: ReadAITokenRequest,
+    current_user=Depends(get_current_user)
+):
     setup_password = os.getenv("READ_AI_SETUP_PASSWORD")
 
     if not setup_password:
@@ -2287,12 +2395,13 @@ def connect_read_ai(request: ReadAITokenRequest):
             detail="Read AI did not return an access token."
         )
 
-    save_read_ai_credentials(token_data)
+    save_read_ai_credentials(token_data, current_user.id)
 
     return {
         "connected": True,
         "message": "Read AI connected successfully."
     }
+
 
 @app.post("/complete-upload")
 def complete_upload(
@@ -2678,7 +2787,10 @@ INSTRUCTIONS:
         )
 
 @app.post("/chart")
-def generate_chart(request: ChartRequest):
+def generate_chart(
+    request: ChartRequest,
+    current_user=Depends(get_current_user)
+):
     try:
         supabase = get_supabase()
 
@@ -2686,6 +2798,7 @@ def generate_chart(request: ChartRequest):
             supabase.table("datasets")
             .select("*")
             .eq("id", request.dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -2696,7 +2809,6 @@ def generate_chart(request: ChartRequest):
         dataset = response.data[0]
         columns = dataset.get("columns", [])
 
-        # Ask Gemini to select the chart fields using column names only
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
         prompt = f"""
@@ -2778,7 +2890,6 @@ Return ONLY valid JSON:
         totals = {}
         maximum_labels = 500
 
-        # Support both old database datasets and new Storage uploads
         if dataset.get("storage_path"):
             batches = iter_stored_batches(
                 supabase,
@@ -2795,7 +2906,6 @@ Return ONLY valid JSON:
 
             batches = old_batches()
 
-        # Process all rows in batches and aggregate chart values
         for batch in batches:
             if x_column not in batch.columns or y_column not in batch.columns:
                 continue
@@ -2858,11 +2968,14 @@ Return ONLY valid JSON:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-
 @app.get("/cleaning-report/{dataset_id}")
-def cleaning_report(dataset_id: str):
+def cleaning_report(
+    dataset_id: str,
+    current_user=Depends(get_current_user)
+):
     import sqlite3
     import hashlib
+
     temporary_db = None
     connection = None
 
@@ -2873,6 +2986,7 @@ def cleaning_report(dataset_id: str):
             supabase.table("datasets")
             .select("*")
             .eq("id", dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -2968,7 +3082,6 @@ def cleaning_report(dataset_id: str):
                                 date_issues.get(column, 0) + invalid_count
                             )
 
-            # Count exact duplicate rows using a disk-based SQLite table
             for row in batch.to_dict(orient="records"):
                 row_text = json.dumps(
                     row,
@@ -3022,10 +3135,11 @@ def cleaning_report(dataset_id: str):
 
 
 
-
-
 @app.post("/clean-dataset")
-def clean_dataset(request: CleaningRequest):
+def clean_dataset(
+    request: CleaningRequest,
+    current_user=Depends(get_current_user)
+):
     temporary_path = None
     duplicate_db = None
     connection = None
@@ -3042,6 +3156,7 @@ def clean_dataset(request: CleaningRequest):
             supabase.table("datasets")
             .select("*")
             .eq("id", request.dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -3196,7 +3311,9 @@ def clean_dataset(request: CleaningRequest):
             + ".csv.gz"
         )
 
-        storage_path = f"cleaned/{uuid.uuid4()}_{cleaned_name}"
+        storage_path = (
+            f"{current_user.id}/cleaned/{uuid.uuid4()}_{cleaned_name}"
+        )
 
         with open(temporary_path, "rb") as file:
             supabase.storage.from_("datasets").upload(
@@ -3209,6 +3326,7 @@ def clean_dataset(request: CleaningRequest):
             )
 
         saved = supabase.table("datasets").insert({
+            "user_id": current_user.id,
             "name": cleaned_name,
             "file_type": "csv.gz",
             "columns": columns,
@@ -3259,9 +3377,12 @@ def clean_dataset(request: CleaningRequest):
 
 
 
-
 @app.get("/download-cleaned/{dataset_id}")
-def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
+def download_cleaned_dataset(
+    dataset_id: str,
+    file_format: str = "csv",
+    current_user=Depends(get_current_user)
+):
     import csv
     import shutil
     from openpyxl import Workbook
@@ -3289,6 +3410,7 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
             supabase.table("datasets")
             .select("*")
             .eq("id", dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -3548,7 +3670,6 @@ def download_cleaned_dataset(dataset_id: str, file_format: str = "csv"):
     except Exception as e:
         cleanup_files()
         raise HTTPException(status_code=500, detail=str(e))
-
 
 
 @app.get("/app", response_class=HTMLResponse)
@@ -4603,8 +4724,12 @@ def extract_meeting_text(file_bytes, extension):
 
     return ""
 
+
 @app.post("/meeting/analyze")
-async def analyze_meeting(file: UploadFile = File(...)):
+async def analyze_meeting(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user)
+):
     """Analyse an uploaded meeting transcript using Gemini."""
 
     allowed_extensions = ["pdf", "docx", "txt", "vtt", "srt"]
@@ -4739,7 +4864,6 @@ MEETING TRANSCRIPT:
 
     except Exception as error:
         print("Meeting analysis error:", str(error))
-        
 
         raise HTTPException(
             status_code=500,
