@@ -2292,7 +2292,10 @@ def connect_read_ai(request: ReadAITokenRequest):
     }
 
 @app.post("/complete-upload")
-def complete_upload(request: CompleteUploadRequest):
+def complete_upload(
+    request: CompleteUploadRequest,
+    current_user=Depends(get_current_user)
+):
     try:
         extension = request.extension.lower()
 
@@ -2300,6 +2303,13 @@ def complete_upload(request: CompleteUploadRequest):
             raise HTTPException(
                 status_code=400,
                 detail="Unsupported file type"
+            )
+
+        # Ensure the uploaded file belongs to the logged-in user.
+        if not request.path.startswith(f"{current_user.id}/"):
+            raise HTTPException(
+                status_code=403,
+                detail="You cannot access this uploaded file."
             )
 
         supabase = get_supabase()
@@ -2312,6 +2322,7 @@ def complete_upload(request: CompleteUploadRequest):
         )
 
         result = supabase.table("datasets").insert({
+            "user_id": current_user.id,
             "name": request.filename,
             "file_type": extension,
             "columns": file_info["columns"],
@@ -2337,7 +2348,6 @@ def complete_upload(request: CompleteUploadRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-        
 
 @app.post("/chat")
 def chat_with_dataset(request: ChatRequest):
