@@ -57,6 +57,44 @@ def get_supabase() -> Client:
 
     return create_client(url, key)
 
+def get_current_user(request: Request):
+    authorization = request.headers.get("Authorization")
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=401,
+            detail="Please log in to continue."
+        )
+
+    access_token = authorization.split(" ", 1)[1].strip()
+
+    if not access_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Your login session is invalid. Please log in again."
+        )
+
+    try:
+        supabase = get_supabase()
+        response = supabase.auth.get_user(access_token)
+
+        if not response.user:
+            raise HTTPException(
+                status_code=401,
+                detail="Your login session is invalid. Please log in again."
+            )
+
+        return response.user
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Your login session could not be verified. Please log in again."
+        )
+
 def save_google_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
