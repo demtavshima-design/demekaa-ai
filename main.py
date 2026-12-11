@@ -103,6 +103,19 @@ def check_current_user(current_user=Depends(get_current_user)):
         "email": current_user.email
     }
 
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class PasswordResetRequest(BaseModel):
+    email: str
+
 @app.post("/auth/signup")
 def signup(data: SignupRequest):
     try:
@@ -730,7 +743,11 @@ def inspect_excel_file(file):
     return sheet_names, sheet_info, columns
 
 @app.post("/prepare-upload")
-def prepare_upload(filename: str, extension: str):
+def prepare_upload(
+    filename: str,
+    extension: str,
+    current_user=Depends(get_current_user)
+):
     try:
         if extension.lower() not in ["csv", "xlsx"]:
             raise HTTPException(
@@ -739,7 +756,7 @@ def prepare_upload(filename: str, extension: str):
             )
 
         safe_filename = os.path.basename(filename)
-        storage_path = f"{uuid.uuid4()}/{safe_filename}"
+        storage_path = f"{current_user.id}/{uuid.uuid4()}/{safe_filename}"
 
         supabase = get_supabase()
 
@@ -748,6 +765,7 @@ def prepare_upload(filename: str, extension: str):
             .from_("datasets")
             .create_signed_upload_url(storage_path)
         )
+
         print("SIGNED UPLOAD RESPONSE KEYS:", list(signed_upload.keys()))
         print("SIGNED UPLOAD TOKEN PRESENT:", bool(signed_upload.get("token")))
 
@@ -1990,7 +2008,10 @@ def database_check():
 
 
 @app.post("/upload")
-async def upload_dataset(file: UploadFile = File(...)):
+async def upload_dataset(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user)
+):
     filename = file.filename or "uploaded_file"
     extension = filename.lower().split(".")[-1]
 
@@ -2034,6 +2055,7 @@ async def upload_dataset(file: UploadFile = File(...)):
         supabase = get_supabase()
 
         result = supabase.table("datasets").insert({
+            "user_id": current_user.id,
             "name": filename,
             "file_type": extension,
             "columns": list(df.columns),
@@ -2051,7 +2073,6 @@ async def upload_dataset(file: UploadFile = File(...)):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
 
 
 @app.post("/analyze/{dataset_id}")
@@ -2205,18 +2226,6 @@ def analyze_dataset(dataset_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-class SignupRequest(BaseModel):
-    email: str
-    password: str
-
-
-class LoginRequest(BaseModel):
-    email: str
-    password: str
-
-class PasswordResetRequest(BaseModel):
-    email: str
 
 class ChatRequest(BaseModel):
     dataset_id: str
