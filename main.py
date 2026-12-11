@@ -2353,7 +2353,10 @@ def complete_upload(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/chat")
-def chat_with_dataset(request: ChatRequest):
+def chat_with_dataset(
+    request: ChatRequest,
+    current_user=Depends(get_current_user)
+):
     try:
         supabase = get_supabase()
 
@@ -2361,6 +2364,7 @@ def chat_with_dataset(request: ChatRequest):
             supabase.table("datasets")
             .select("*")
             .eq("id", request.dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -2371,7 +2375,6 @@ def chat_with_dataset(request: ChatRequest):
         dataset = response.data[0]
         columns = dataset.get("columns", [])
 
-        # Read the complete dataset in batches of 5,000 rows
         if dataset.get("storage_path"):
             batches = iter_stored_batches(
                 supabase,
@@ -2389,7 +2392,6 @@ def chat_with_dataset(request: ChatRequest):
 
             batches = old_batches()
 
-        # Identify columns
         column_lookup = {
             str(column).strip().lower(): column
             for column in columns
@@ -2403,7 +2405,6 @@ def chat_with_dataset(request: ChatRequest):
         stock_col = column_lookup.get("stockcode")
         country_col = column_lookup.get("country")
 
-        # Full-dataset calculations
         total_rows = 0
         missing_values = {column: 0 for column in columns}
 
@@ -2431,7 +2432,6 @@ def chat_with_dataset(request: ChatRequest):
                         target.get(label, 0.0) + float(value)
                     )
 
-        # Process every batch until the entire dataset is read
         for batch in batches:
             if batch.empty:
                 continue
@@ -2463,7 +2463,6 @@ def chat_with_dataset(request: ChatRequest):
                 transaction_value.sum()
             )
 
-            # Identify cancellations and returns
             cancelled = quantity.lt(0).fillna(False)
 
             if invoice_col:
@@ -2497,7 +2496,6 @@ def chat_with_dataset(request: ChatRequest):
                 quantity[valid_sales].sum()
             )
 
-            # Product revenue and quantity
             product_col = description_col or stock_col
 
             if product_col:
@@ -2519,7 +2517,6 @@ def chat_with_dataset(request: ChatRequest):
                     product_data.groupby("product")["quantity"].sum()
                 )
 
-            # Revenue by country
             if country_col:
                 country_data = pd.DataFrame({
                     "country": batch[country_col].astype("string"),
@@ -2533,7 +2530,6 @@ def chat_with_dataset(request: ChatRequest):
                     country_data.groupby("country")["revenue"].sum()
                 )
 
-            # Revenue by month
             if date_col:
                 dates = pd.to_datetime(
                     batch[date_col],
@@ -2555,7 +2551,6 @@ def chat_with_dataset(request: ChatRequest):
                     monthly_data.groupby("month")["revenue"].sum()
                 )
 
-        # Rank products
         top_products = sorted(
             product_revenue.items(),
             key=lambda item: item[1],
@@ -2568,7 +2563,6 @@ def chat_with_dataset(request: ChatRequest):
             reverse=True
         )[:10]
 
-        # Calculate country revenue and percentage contribution
         sorted_countries = sorted(
             country_revenue.items(),
             key=lambda item: item[1],
