@@ -17,7 +17,7 @@ from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
