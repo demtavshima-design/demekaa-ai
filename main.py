@@ -103,6 +103,33 @@ def check_current_user(current_user=Depends(get_current_user)):
         "email": current_user.email
     }
 
+@app.post("/auth/signup")
+def signup(data: SignupRequest):
+    try:
+        supabase = get_supabase()
+
+        response = supabase.auth.sign_up({
+            "email": data.email,
+            "password": data.password
+        })
+
+        if response.session:
+            return {
+                "message": "Account created successfully.",
+                "access_token": response.session.access_token,
+                "refresh_token": response.session.refresh_token
+            }
+
+        return {
+            "message": "Account created. Please check your email to confirm your account."
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
 def save_google_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
