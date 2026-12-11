@@ -2076,7 +2076,10 @@ async def upload_dataset(
 
 
 @app.post("/analyze/{dataset_id}")
-def analyze_dataset(dataset_id: str):
+def analyze_dataset(
+    dataset_id: str,
+    current_user=Depends(get_current_user)
+):
     try:
         import math
 
@@ -2086,6 +2089,7 @@ def analyze_dataset(dataset_id: str):
             supabase.table("datasets")
             .select("*")
             .eq("id", dataset_id)
+            .eq("user_id", current_user.id)
             .limit(1)
             .execute()
         )
@@ -2095,7 +2099,6 @@ def analyze_dataset(dataset_id: str):
 
         dataset = response.data[0]
 
-        # Support older datasets stored directly in the database
         if not dataset.get("storage_path"):
             df = pd.DataFrame(dataset.get("data", []))
             numeric_df = df.apply(pd.to_numeric, errors="coerce")
@@ -2212,6 +2215,7 @@ def analyze_dataset(dataset_id: str):
             }
 
         supabase.table("analysis_reports").insert({
+            "user_id": current_user.id,
             "dataset_id": dataset_id,
             "question": "Basic dataset analysis",
             "result": analysis
@@ -2226,7 +2230,6 @@ def analyze_dataset(dataset_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
 class ChatRequest(BaseModel):
     dataset_id: str
     message: str
