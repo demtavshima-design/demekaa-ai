@@ -130,6 +130,37 @@ def signup(data: SignupRequest):
             detail=str(e)
         )
 
+@app.post("/auth/login")
+def login(data: LoginRequest):
+    try:
+        supabase = get_supabase()
+
+        response = supabase.auth.sign_in_with_password({
+            "email": data.email,
+            "password": data.password
+        })
+
+        if not response.session:
+            raise HTTPException(
+                status_code=401,
+                detail="Login failed. Please check your email and password."
+            )
+
+        return {
+            "message": "Login successful.",
+            "access_token": response.session.access_token,
+            "refresh_token": response.session.refresh_token
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Login failed. Check your details or confirm your email."
+        )
+
 def save_google_credentials(credentials):
     credentials_data = json.loads(credentials.to_json())
 
