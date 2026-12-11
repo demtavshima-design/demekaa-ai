@@ -2199,6 +2199,9 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
+class PasswordResetRequest(BaseModel):
+    email: str
+
 class ChatRequest(BaseModel):
     dataset_id: str
     message: str
