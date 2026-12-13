@@ -17,7 +17,7 @@ from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends, Response
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
@@ -57,21 +57,19 @@ def get_supabase() -> Client:
 
     return create_client(url, key)
 
+
 def get_current_user(request: Request):
-    authorization = request.headers.get("Authorization")
+    access_token = request.cookies.get("da_access_token")
 
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(
-            status_code=401,
-            detail="Please log in to continue."
-        )
-
-    access_token = authorization.split(" ", 1)[1].strip()
+    if not access_token:
+        authorization = request.headers.get("Authorization", "")
+        if authorization.startswith("Bearer "):
+            access_token = authorization.split(" ", 1)[1].strip()
 
     if not access_token:
         raise HTTPException(
             status_code=401,
-            detail="Your login session is invalid. Please log in again."
+            detail="Please log in to continue."
         )
 
     try:
@@ -116,54 +114,83 @@ class LoginRequest(BaseModel):
 class PasswordResetRequest(BaseModel):
     email: str
 
+
 @app.post("/auth/signup")
-def signup(data: SignupRequest):
+def signup(data: SignupRequest, response: Response):
     try:
         supabase = get_supabase()
 
-        response = supabase.auth.sign_up({
+        result = supabase.auth.sign_up({
             "email": data.email,
             "password": data.password
         })
 
-        if response.session:
-            return {
-                "message": "Account created successfully.",
-                "access_token": response.session.access_token,
-                "refresh_token": response.session.refresh_token
-            }
+        if result.session:
+            response.set_cookie(
+                key="da_access_token",
+                value=result.session.access_token,
+                httponly=True,
+                secure=True,
+                samesite="lax",
+                max_age=int(result.session.expires_in or 3600),
+                path="/"
+            )
+            response.set_cookie(
+                key="da_refresh_token",
+                value=result.session.refresh_token,
+                httponly=True,
+                secure=True,
+                samesite="lax",
+                max_age=60 * 60 * 24 * 30,
+                path="/"
+            )
+
+            return {"message": "Account created successfully."}
 
         return {
             "message": "Account created. Please check your email to confirm your account."
         }
 
     except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=400, detail=str(e))
+
 
 @app.post("/auth/login")
-def login(data: LoginRequest):
+def login(data: LoginRequest, response: Response):
     try:
         supabase = get_supabase()
 
-        response = supabase.auth.sign_in_with_password({
+        result = supabase.auth.sign_in_with_password({
             "email": data.email,
             "password": data.password
         })
 
-        if not response.session:
+        if not result.session:
             raise HTTPException(
                 status_code=401,
                 detail="Login failed. Please check your email and password."
             )
 
-        return {
-            "message": "Login successful.",
-            "access_token": response.session.access_token,
-            "refresh_token": response.session.refresh_token
-        }
+        response.set_cookie(
+            key="da_access_token",
+            value=result.session.access_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=int(result.session.expires_in or 3600),
+            path="/"
+        )
+        response.set_cookie(
+            key="da_refresh_token",
+            value=result.session.refresh_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=60 * 60 * 24 * 30,
+            path="/"
+        )
+
+        return {"message": "Login successful."}
 
     except HTTPException:
         raise
@@ -173,6 +200,7 @@ def login(data: LoginRequest):
             status_code=401,
             detail="Login failed. Check your details or confirm your email."
         )
+
 
 @app.post("/auth/password-reset")
 def password_reset(data: PasswordResetRequest):
@@ -188,6 +216,75 @@ def password_reset(data: PasswordResetRequest):
         raise HTTPException(
             status_code=400,
             detail="Unable to send the password-reset email. Please try again."
+        )
+
+@app.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(
+        key="da_access_token",
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax"
+    )
+    response.delete_cookie(
+        key="da_refresh_token",
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax"
+    )
+
+    return {"message": "Logged out successfully."}
+
+
+@app.post("/auth/refresh")
+def refresh_session(request: Request, response: Response):
+    refresh_token = request.cookies.get("da_refresh_token")
+
+    if not refresh_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please log in again."
+        )
+
+    try:
+        supabase = get_supabase()
+        result = supabase.auth.refresh_session(refresh_token)
+
+        if not result.session:
+            raise HTTPException(
+                status_code=401,
+                detail="Your session has expired. Please log in again."
+            )
+
+        response.set_cookie(
+            key="da_access_token",
+            value=result.session.access_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=int(result.session.expires_in or 3600),
+            path="/"
+        )
+        response.set_cookie(
+            key="da_refresh_token",
+            value=result.session.refresh_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=60 * 60 * 24 * 30,
+            path="/"
+        )
+
+        return {"message": "Session refreshed successfully."}
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Unable to refresh your session. Please log in again."
         )
 
 
@@ -3726,8 +3823,32 @@ def chat_page():
         </style>
     </head>
     <body>
+        <!-- LOGIN / SIGNUP SCREEN -->
+        <div id="auth-screen" style="
+            position:fixed; inset:0; z-index:9999; background:#f4f6f8;
+            display:flex; align-items:center; justify-content:center; padding:20px;
+        ">
+            <div style="background:white; padding:25px; border-radius:12px; width:100%; max-width:400px; box-sizing:border-box;">
+                <h2 style="margin-top:0;">Demekaa AI Data Analyst</h2>
+                <p id="auth-description">Log in to continue to your workspace.</p>
+                <form id="auth-form">
+                    <label for="auth-email">Email address</label>
+                    <input id="auth-email" type="email" autocomplete="email" required>
+                    <label for="auth-password">Password</label>
+                    <input id="auth-password" type="password" autocomplete="current-password" minlength="6" required>
+                    <button id="auth-submit" type="submit">Log In</button>
+                </form>
+                <p id="auth-message" role="status" aria-live="polite"></p>
+                <p><a href="#" id="auth-toggle">Create an account</a></p>
+            </div>
+        </div>
+
+        <div id="app-content" style="display:none;">
         <div class="container">
-            <h2>Demekaa AI Data Analyst</h2>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+                <h2>Demekaa AI Data Analyst</h2>
+                <button type="button" onclick="logOut()" style="width:auto; padding:9px 14px;">Log Out</button>
+            </div>
             <p>Ask questions about your uploaded dataset.</p>
 
             <label>Upload your dataset</label>
@@ -3871,11 +3992,133 @@ def chat_page():
 </div>
 <!-- END MEETING ASSISTANT -->
 
+        </div>
+
 <script src="https://cdn.jsdelivr.net/npm/tus-js-client@4/dist/tus.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
         <script>
         let history = [];
         let chartInstance = null;
+
+        // Authentication screen: existing app functions remain unchanged.
+        let authMode = "login";
+
+        function setAuthMessage(message, isError = false) {
+            const box = document.getElementById("auth-message");
+            box.textContent = message;
+            box.style.color = isError ? "#b91c1c" : "#187044";
+        }
+
+        function showAuthenticatedApp() {
+            document.getElementById("auth-screen").style.display = "none";
+            document.getElementById("app-content").style.display = "block";
+        }
+
+        function showLoginScreen(message = "") {
+            document.getElementById("app-content").style.display = "none";
+            document.getElementById("auth-screen").style.display = "flex";
+            if (message) setAuthMessage(message, true);
+        }
+
+        function setAuthMode(mode) {
+            authMode = mode;
+            const isLogin = mode === "login";
+            document.getElementById("auth-description").textContent = isLogin
+                ? "Log in to continue to your workspace."
+                : "Create an account to use Demekaa AI Data Analyst.";
+            document.getElementById("auth-submit").textContent = isLogin ? "Log In" : "Create Account";
+            document.getElementById("auth-toggle").textContent = isLogin
+                ? "Create an account"
+                : "Already have an account? Log in";
+            document.getElementById("auth-password").autocomplete = isLogin ? "current-password" : "new-password";
+            setAuthMessage("");
+        }
+
+        document.getElementById("auth-toggle").addEventListener("click", function(event) {
+            event.preventDefault();
+            setAuthMode(authMode === "login" ? "signup" : "login");
+        });
+
+        document.getElementById("auth-form").addEventListener("submit", async function(event) {
+            event.preventDefault();
+            const email = document.getElementById("auth-email").value.trim();
+            const password = document.getElementById("auth-password").value;
+            const submitButton = document.getElementById("auth-submit");
+            submitButton.disabled = true;
+            setAuthMessage(authMode === "login" ? "Logging in..." : "Creating your account...");
+
+            try {
+                const endpoint = authMode === "login" ? "/auth/login" : "/auth/signup";
+                const response = await fetch(endpoint, {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ email, password })
+                });
+                const result = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(result.detail || "Authentication failed. Please try again.");
+                }
+
+                if (authMode === "signup") {
+                    const sessionCheck = await fetch("/auth/me", { credentials: "same-origin" });
+                    if (!sessionCheck.ok) {
+                        setAuthMessage(result.message || "Account created. Check your email to confirm it, then log in.");
+                        return;
+                    }
+                }
+
+                const check = await fetch("/auth/me", { credentials: "same-origin" });
+                if (!check.ok) {
+                    throw new Error("Your account was accepted, but the login session was not established. Please try logging in again.");
+                }
+
+                setAuthMessage("");
+                showAuthenticatedApp();
+            } catch (error) {
+                setAuthMessage(error.message, true);
+            } finally {
+                submitButton.disabled = false;
+            }
+        });
+
+        async function checkAuthSession() {
+            try {
+                let response = await fetch("/auth/me", { credentials: "same-origin" });
+                if (response.status === 401) {
+                    const refresh = await fetch("/auth/refresh", {
+                        method: "POST",
+                        credentials: "same-origin"
+                    });
+                    if (refresh.ok) {
+                        response = await fetch("/auth/me", { credentials: "same-origin" });
+                    }
+                }
+                if (response.ok) {
+                    showAuthenticatedApp();
+                } else {
+                    showLoginScreen();
+                }
+            } catch (error) {
+                showLoginScreen("Unable to verify your session. Please check your connection.");
+            }
+        }
+
+        async function logOut() {
+            try {
+                await fetch("/auth/logout", {
+                    method: "POST",
+                    credentials: "same-origin"
+                });
+            } finally {
+                history = [];
+                showLoginScreen("You have been logged out.");
+                setAuthMode("login");
+            }
+        }
+
+        document.addEventListener("DOMContentLoaded", checkAuthSession);
         
 async function uploadFile() {
     const fileInput = document.getElementById("file");
