@@ -1440,8 +1440,10 @@ Rules:
 - Use the actual meeting date, not the email sending date.
 - Do not mistake general event announcements or past events for upcoming meetings.
 - Preserve the date and time stated in the email.
+- Return date as YYYY-MM-DD only when the actual date is unambiguous; otherwise use "Not specified".
+- Return start_time and end_time as 24-hour HH:MM only when unambiguous.
+- Return timezone as an IANA timezone name only when reliably identified; otherwise use "Not specified".
 - Do not convert time zones.
-- If the timezone is not stated, use "Not specified".
 - If the end time is missing, use null.
 - If there is no meeting link, use null.
 - Do not invent dates, times, titles or links.
@@ -1510,6 +1512,87 @@ class CalendarEventRequest(BaseModel):
     end_datetime: str
     timezone: str
     meeting_link: str = ""
+
+
+class InvitationCalendarRequest(BaseModel):
+    title: str
+    date: str
+    start_time: str
+    end_time: str
+    timezone: str
+    meeting_link: str = ""
+    source_message_id: str
+    confirm_conflicts: bool = False
+
+
+@app.post("/calendar/create-from-invitation")
+async def create_calendar_event_from_invitation(
+    request: InvitationCalendarRequest,
+    current_user=Depends(get_current_user)
+):
+    credentials = get_calendar_credentials(current_user.id)
+    if not credentials:
+        raise HTTPException(status_code=401, detail="Google Calendar is not connected. Connect it first.")
+
+    try:
+        meeting_timezone = ZoneInfo(request.timezone)
+        meeting_date = datetime.strptime(request.date, "%Y-%m-%d").date()
+        start_time = datetime.strptime(request.start_time, "%H:%M").time()
+        end_time = datetime.strptime(request.end_time, "%H:%M").time()
+        start_dt = datetime.combine(meeting_date, start_time, tzinfo=meeting_timezone)
+        end_dt = datetime.combine(meeting_date, end_time, tzinfo=meeting_timezone)
+        if end_dt <= start_dt:
+            raise ValueError("Meeting end time must be after start time.")
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="A clear date, start time, end time and valid timezone are required. " + str(error))
+
+    try:
+        service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
+        duplicates = service.events().list(
+            calendarId="primary",
+            privateExtendedProperty=f"d_assist_message_id={request.source_message_id}",
+            maxResults=10
+        ).execute().get("items", [])
+        if duplicates:
+            return {"status": "already_added", "message": "This invitation has already been added to Google Calendar.", "event_link": duplicates[0].get("htmlLink", "")}
+
+        existing = service.events().list(
+            calendarId="primary", timeMin=start_dt.isoformat(), timeMax=end_dt.isoformat(),
+            singleEvents=True, maxResults=100, orderBy="startTime"
+        ).execute()
+        conflicts = []
+        for event in existing.get("items", []):
+            event_start = event.get("start", {}).get("dateTime") or event.get("start", {}).get("date")
+            event_end = event.get("end", {}).get("dateTime") or event.get("end", {}).get("date")
+            if not event_start or not event_end:
+                continue
+            current_start = datetime.fromisoformat(event_start.replace("Z", "+00:00"))
+            current_end = datetime.fromisoformat(event_end.replace("Z", "+00:00"))
+            if current_start.tzinfo is None:
+                current_start = current_start.replace(tzinfo=meeting_timezone)
+            if current_end.tzinfo is None:
+                current_end = current_end.replace(tzinfo=meeting_timezone)
+            if current_start < end_dt and current_end > start_dt:
+                conflicts.append({"title": event.get("summary", "Untitled event"), "start": event_start, "end": event_end})
+
+        if conflicts and not request.confirm_conflicts:
+            return {"status": "possible_conflict", "message": "Existing events overlap with this meeting.", "conflicts": conflicts}
+        if not request.confirm_conflicts:
+            return {"status": "ready_for_confirmation", "message": "No overlapping events were found."}
+
+        event_body = {
+            "summary": request.title,
+            "start": {"dateTime": start_dt.isoformat(), "timeZone": request.timezone},
+            "end": {"dateTime": end_dt.isoformat(), "timeZone": request.timezone},
+            "extendedProperties": {"private": {"d_assist_message_id": request.source_message_id}}
+        }
+        if request.meeting_link:
+            event_body["description"] = "Meeting link: " + request.meeting_link
+            event_body["location"] = request.meeting_link
+        created = service.events().insert(calendarId="primary", body=event_body).execute()
+        return {"status": "created", "message": "Meeting added to Google Calendar successfully.", "event_link": created.get("htmlLink", "")}
+    except Exception as error:
+        raise HTTPException(status_code=500, detail="Could not add the meeting to Google Calendar: " + str(error))
 
 
 @app.post("/calendar/check-event")
@@ -4076,12 +4159,10 @@ def chat_page():
 <hr>
 
 <h3>Meeting Invitations</h3>
-<p>Find scheduled meetings in your Gmail and check them against your calendar.</p>
-
-<button type="button" onclick="loadMeetingInvitations()">
-    Find Meeting Invitations
-</button>
-
+<p>Find meeting invitations, check for calendar conflicts, and add approved meetings to Google Calendar.</p>
+<div id="calendar-connection-status" style="margin:10px 0;">Checking Google Calendar connection...</div>
+<button type="button" id="calendar-connect-button" onclick="window.location.href='/calendar/connect'" style="display:none;">Connect Google Calendar</button>
+<button type="button" onclick="loadMeetingInvitations()">Find Meeting Invitations</button>
 <div id="gmail-meeting-invitations" style="margin-top: 15px;"></div>
 
 
@@ -4161,6 +4242,9 @@ def chat_page():
                 tabs[key].classList.toggle("active", key === section);
                 tabs[key].setAttribute("aria-selected", key === section ? "true" : "false");
             });
+            if (section === "gmail") {
+                loadMeetingInvitations();
+            }
         }
 
         function showLoginScreen(message = "") {
@@ -4937,8 +5021,25 @@ async function summariseGmailEmail(messageId) {
 }
 
 
+async function refreshCalendarConnectionStatus() {
+    const status = document.getElementById("calendar-connection-status");
+    const connectButton = document.getElementById("calendar-connect-button");
+    if (!status || !connectButton) return;
+    try {
+        const response = await fetch("/calendar/status");
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Could not check Calendar connection.");
+        status.textContent = data.connected ? "Google Calendar is connected." : "Google Calendar is not connected. Connect it to add approved invitations.";
+        connectButton.style.display = data.connected ? "none" : "inline-block";
+    } catch (error) {
+        status.textContent = "Calendar connection status: " + error.message;
+        connectButton.style.display = "inline-block";
+    }
+}
+
 async function loadMeetingInvitations() {
     const container = document.getElementById("gmail-meeting-invitations");
+    refreshCalendarConnectionStatus();
 
     container.textContent = "Searching Gmail for meeting invitations...";
 
@@ -5033,12 +5134,85 @@ async function extractGmailMeeting(messageId, card) {
                 "\\nMeeting link: " + (meeting.meeting_link || "Not provided");
             details.style.whiteSpace = "pre-wrap";
 
+            const addButton = document.createElement("button");
+            addButton.type = "button";
+            addButton.textContent = "Check and Add to Google Calendar";
+            addButton.style.marginTop = "8px";
+            addButton.onclick = () => addInvitationToCalendar(meeting, messageId, addButton);
+
+            const calendarResult = document.createElement("p");
+            calendarResult.style.whiteSpace = "pre-wrap";
+            calendarResult.style.marginTop = "8px";
+
             meetingCard.appendChild(details);
+            meetingCard.appendChild(addButton);
+            meetingCard.appendChild(calendarResult);
             resultBox.appendChild(meetingCard);
         });
 
     } catch (error) {
         resultBox.textContent = "Extraction error: " + error.message;
+    }
+}
+
+async function addInvitationToCalendar(meeting, messageId, button) {
+    const resultBox = button.parentElement.querySelector("p:last-child");
+    const payload = {
+        title: meeting.title || "Meeting",
+        date: meeting.date || "",
+        start_time: meeting.start_time || "",
+        end_time: meeting.end_time || "",
+        timezone: meeting.timezone || "",
+        meeting_link: meeting.meeting_link || "",
+        source_message_id: messageId,
+        confirm_conflicts: false
+    };
+    if (!payload.date || !payload.start_time || !payload.end_time || !payload.timezone ||
+        payload.date === "Not specified" || payload.timezone === "Not specified") {
+        resultBox.textContent = "This invitation needs a clear date, start time, end time and timezone. D-Assist will not guess missing details.";
+        return;
+    }
+    button.disabled = true;
+    resultBox.textContent = "Checking your Google Calendar for conflicts...";
+    try {
+        let response = await fetch("/calendar/create-from-invitation", {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+        });
+        let data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Calendar check failed.");
+        if (data.status === "already_added") {
+            resultBox.textContent = data.message;
+            if (data.event_link) {
+                const link = document.createElement("a"); link.href = data.event_link; link.target = "_blank";
+                link.rel = "noopener noreferrer"; link.textContent = " Open calendar event"; resultBox.appendChild(link);
+            }
+            return;
+        }
+        let promptText = "No overlapping calendar events were found. Add '" + payload.title + "' to Google Calendar?";
+        if (data.status === "possible_conflict") {
+            const conflicts = (data.conflicts || []).map(item => "- " + (item.title || "Existing event") + " (" + (item.start || "time unavailable") + ")").join("\n");
+            promptText = "Potential calendar conflicts:\n" + conflicts + "\n\nDo you still want to add '" + payload.title + "'?";
+        }
+        if (!window.confirm(promptText)) {
+            resultBox.textContent = "Not added. Your calendar was left unchanged.";
+            return;
+        }
+        payload.confirm_conflicts = true;
+        response = await fetch("/calendar/create-from-invitation", {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+        });
+        data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Could not add the meeting.");
+        resultBox.textContent = data.message || "Meeting added to Google Calendar.";
+        if (data.event_link) {
+            const link = document.createElement("a"); link.href = data.event_link; link.target = "_blank";
+            link.rel = "noopener noreferrer"; link.textContent = " View calendar event"; resultBox.appendChild(link);
+        }
+    } catch (error) {
+        resultBox.textContent = "Calendar error: " + error.message;
+        if (error.message.toLowerCase().includes("not connected")) refreshCalendarConnectionStatus();
+    } finally {
+        button.disabled = false;
     }
 }
 
