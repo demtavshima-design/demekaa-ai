@@ -1116,10 +1116,7 @@ async def gmail_callback(request: Request, state: str = None):
     request.session.pop("gmail_code_verifier", None)
     request.session.pop("gmail_user_id", None)
 
-    return HTMLResponse(
-        "<h2>Gmail connected successfully.</h2>"
-        "<p>You can return to Demekaa AI Data Analyst.</p>"
-    )
+    return RedirectResponse(url="/app?tab=gmail", status_code=303)
 
 
 @app.get("/gmail/status")
@@ -4224,6 +4221,11 @@ def chat_page():
             document.getElementById("startup-screen").style.display = "none";
             document.getElementById("auth-screen").style.display = "none";
             document.getElementById("app-content").style.display = "block";
+
+            const requestedTab = new URLSearchParams(window.location.search).get("tab");
+            if (requestedTab === "gmail") {
+                switchAppTab("gmail");
+            }
         }
 
         function switchAppTab(section) {
@@ -5211,8 +5213,8 @@ async function addInvitationToCalendar(meeting, messageId, button) {
         }
         let promptText = "No overlapping calendar events were found. Add '" + payload.title + "' to Google Calendar?";
         if (data.status === "possible_conflict") {
-            const conflicts = (data.conflicts || []).map(item => "- " + (item.title || "Existing event") + " (" + (item.start || "time unavailable") + ")").join("\\n");
-            promptText = "Potential calendar conflicts:\\n" + conflicts + "\\n\\nDo you still want to add '" + payload.title + "'?";
+            const conflicts = (data.conflicts || []).map(item => "- " + (item.title || "Existing event") + " (" + (item.start || "time unavailable") + ")").join("\n");
+            promptText = "Potential calendar conflicts:\n" + conflicts + "\n\nDo you still want to add '" + payload.title + "'?";
         }
         if (!window.confirm(promptText)) {
             resultBox.textContent = "Not added. Your calendar was left unchanged.";
