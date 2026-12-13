@@ -225,6 +225,11 @@ def google_app_callback(request: Request):
     auth_code = request.query_params.get("code")
     oauth_error = request.query_params.get("error_description") or request.query_params.get("error")
     code_verifier = request.session.pop("app_google_code_verifier", None)
+    print("Google callback check:", {
+    "has_code": bool(auth_code),
+    "has_verifier": bool(code_verifier),
+    "has_oauth_error": bool(oauth_error)
+})
 
     if oauth_error:
         return HTMLResponse(
