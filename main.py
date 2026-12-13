@@ -28,6 +28,7 @@ from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from googleapiclient.discovery import build
 from starlette.middleware.sessions import SessionMiddleware
+from pywebpush import webpush, WebPushException
 
 app = FastAPI(
     title="Demekaa AI Data Analyst",
@@ -95,6 +96,105 @@ def get_current_user(request: Request):
         )
 
 @app.get("/auth/google/login")
+
+class PushSubscriptionRequest(BaseModel):
+    subscription: dict
+
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str
+
+
+def get_request_access_token(request: Request):
+    token = request.cookies.get("da_access_token")
+    if not token:
+        authorization = request.headers.get("Authorization", "")
+        if authorization.startswith("Bearer "):
+            token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Please log in to manage notifications.")
+    return token
+
+
+def get_user_push_client(request: Request):
+    client = get_supabase()
+    client.postgrest.auth(get_request_access_token(request))
+    return client
+
+
+@app.get("/push/public-key")
+def get_push_public_key():
+    public_key = os.getenv("VAPID_PUBLIC_KEY")
+    if not public_key:
+        raise HTTPException(status_code=503, detail="Push notifications are not configured yet.")
+    return {"public_key": public_key}
+
+
+@app.post("/push/subscribe")
+def save_push_subscription(
+    data: PushSubscriptionRequest,
+    request: Request,
+    current_user=Depends(get_current_user)
+):
+    endpoint = data.subscription.get("endpoint")
+    if not endpoint:
+        raise HTTPException(status_code=400, detail="A valid push subscription is required.")
+    try:
+        client = get_user_push_client(request)
+        client.table("push_subscriptions").delete().eq("user_id", current_user.id).eq("endpoint", endpoint).execute()
+        client.table("push_subscriptions").insert({
+            "user_id": current_user.id,
+            "endpoint": endpoint,
+            "subscription": data.subscription
+        }).execute()
+        return {"status": "subscribed", "message": "This device is registered for D-Assist notifications."}
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=500, detail="Could not save this device's notification subscription: " + str(error))
+
+
+@app.post("/push/unsubscribe")
+def remove_push_subscription(
+    data: PushUnsubscribeRequest,
+    request: Request,
+    current_user=Depends(get_current_user)
+):
+    try:
+        client = get_user_push_client(request)
+        client.table("push_subscriptions").delete().eq("user_id", current_user.id).eq("endpoint", data.endpoint).execute()
+        return {"status": "unsubscribed"}
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=500, detail="Could not remove this device's notification subscription: " + str(error))
+
+
+def send_push_to_user(user_id: str, request: Request, title: str, body: str, url: str = "/app"):
+    """Send a web push to the signed-in user's registered devices."""
+    public_key = os.getenv("VAPID_PUBLIC_KEY")
+    private_key = os.getenv("VAPID_PRIVATE_KEY")
+    subject = os.getenv("VAPID_SUBJECT")
+    if not public_key or not private_key or not subject:
+        return
+    try:
+        client = get_user_push_client(request)
+        result = client.table("push_subscriptions").select("endpoint, subscription").eq("user_id", user_id).execute()
+        for row in result.data or []:
+            try:
+                webpush(
+                    subscription_info=row["subscription"],
+                    data=json.dumps({"title": title, "body": body, "url": url}),
+                    vapid_private_key=private_key,
+                    vapid_claims={"sub": subject}
+                )
+            except WebPushException as error:
+                # Expired device subscriptions can be removed by the user from notification settings.
+                print("Push delivery failed:", str(error))
+    except Exception as error:
+        # A notification failure must never break Gmail meeting extraction.
+        print("Push notification error:", str(error))
+
 def google_app_login(request: Request):
     """Start Google sign-in through Supabase without changing Google service connections."""
     supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
@@ -1351,6 +1451,7 @@ async def gmail_meeting_invitations(
 @app.get("/gmail/extract-meetings/{message_id}")
 async def gmail_extract_meetings(
     message_id: str,
+    request: Request,
     current_user=Depends(get_current_user)
 ):
     credentials = get_gmail_credentials(current_user.id)
@@ -1482,10 +1583,24 @@ Rules:
             response_text[start:end + 1]
         )
 
+        meetings = extracted.get("meetings", [])
+        if meetings:
+            first_meeting = meetings[0] or {}
+            meeting_title = first_meeting.get("title") or email_subject or "New meeting invitation"
+            meeting_date = first_meeting.get("date") or "Date needs review"
+            count_text = f"{len(meetings)} meeting(s) found. "
+            send_push_to_user(
+                current_user.id,
+                request,
+                "Meeting approval required",
+                count_text + str(meeting_title) + " — " + str(meeting_date) + ". Open D-Assist to review before adding to Calendar.",
+                "/app"
+            )
+
         return {
             "message": "Meeting details extracted successfully.",
             "email_subject": email_subject,
-            "meetings": extracted.get("meetings", [])
+            "meetings": meetings
         }
 
     except HTTPException:
