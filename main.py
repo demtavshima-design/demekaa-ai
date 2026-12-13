@@ -95,7 +95,6 @@ def get_current_user(request: Request):
             detail="Your login session could not be verified. Please log in again."
         )
 
-@app.get("/auth/google/login")
 
 class PushSubscriptionRequest(BaseModel):
     subscription: dict
@@ -194,7 +193,8 @@ def send_push_to_user(user_id: str, request: Request, title: str, body: str, url
     except Exception as error:
         # A notification failure must never break Gmail meeting extraction.
         print("Push notification error:", str(error))
-
+        
+@app.get("/auth/google/login")
 def google_app_login(request: Request):
     """Start Google sign-in through Supabase without changing Google service connections."""
     supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
