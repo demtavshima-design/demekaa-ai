@@ -3879,7 +3879,7 @@ def chat_page():
     <!DOCTYPE html>
     <html>
    <head>
-    <title>Demekaa AI Data Analyst</title>
+    <title>D-Assist</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="manifest" href="/static/manifest.json">
     <meta name="theme-color" content="#172554">
@@ -3927,13 +3927,26 @@ def chat_page():
         </style>
     </head>
     <body>
+        <div id="startup-screen" style="position:fixed; inset:0; z-index:10000; background:#172554; color:white; display:flex; flex-direction:column; align-items:center; justify-content:center; font-family:Arial,sans-serif;">
+            <div style="font-size:34px; font-weight:700; letter-spacing:0.5px;">D-Assist</div>
+            <p style="margin-top:12px; color:#dbeafe;">Preparing your workspace...</p>
+            <div style="width:150px; height:4px; background:#475569; border-radius:8px; overflow:hidden; margin-top:10px;"><div style="width:45%; height:100%; background:#ffffff; border-radius:8px; animation:dassist-loading 1.2s ease-in-out infinite alternate;"></div></div>
+        </div>
+        <style>
+            @keyframes dassist-loading { from { transform:translateX(-35%); } to { transform:translateX(145%); } }
+            .app-tabs { display:flex; gap:8px; flex-wrap:wrap; max-width:1050px; margin:18px auto; }
+            .app-tab { width:auto; flex:1 1 150px; margin:0; padding:12px 14px; background:#e2e8f0; color:#183b56; border:1px solid #cbd5e1; font-weight:600; }
+            .app-tab.active { background:#183b56; color:white; border-color:#183b56; }
+            @media (max-width:600px) { body { padding:10px; } .app-tab { flex-basis:100%; } }
+        </style>
+
         <!-- LOGIN / SIGNUP SCREEN -->
         <div id="auth-screen" style="
             position:fixed; inset:0; z-index:9999; background:#f4f6f8;
             display:flex; align-items:center; justify-content:center; padding:20px;
         ">
             <div style="background:white; padding:25px; border-radius:12px; width:100%; max-width:400px; box-sizing:border-box;">
-                <h2 style="margin-top:0;">Demekaa AI Data Analyst</h2>
+                <h2 style="margin-top:0;">D-Assist</h2>
                 <p id="auth-description">Log in to continue to your workspace.</p>
                 <form id="auth-form">
                     <label for="auth-email">Email address</label>
@@ -3956,9 +3969,14 @@ def chat_page():
         </div>
 
         <div id="app-content" style="display:none;">
-        <div class="container">
+        <div class="app-tabs" role="tablist" aria-label="D-Assist sections">
+            <button type="button" class="app-tab active" id="tab-data" role="tab" aria-selected="true" onclick="switchAppTab('data')">Data Analysis</button>
+            <button type="button" class="app-tab" id="tab-gmail" role="tab" aria-selected="false" onclick="switchAppTab('gmail')">Gmail Assistant</button>
+            <button type="button" class="app-tab" id="tab-meetings" role="tab" aria-selected="false" onclick="switchAppTab('meetings')">Meetings &amp; Transcripts</button>
+        </div>
+        <div class="container" id="data-analysis">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-                <h2>Demekaa AI Data Analyst</h2>
+                <h2>D-Assist</h2>
                 <button type="button" onclick="logOut()" style="width:auto; padding:9px 14px;">Log Out</button>
             </div>
             <p>Ask questions about your uploaded dataset.</p>
@@ -4021,7 +4039,7 @@ def chat_page():
 
 <!-- GMAIL ASSISTANT -->
 
-<div class="container" id="gmail-assistant">
+<div class="container" id="gmail-assistant" role="tabpanel" aria-labelledby="tab-gmail" style="display:none;">
 
   <h2>Gmail Assistant</h2>
 
@@ -4071,7 +4089,7 @@ def chat_page():
 
         
 <!-- MEETING ASSISTANT -->
-<div class="container" id="meeting-assistant">
+<div class="container" id="meeting-assistant" role="tabpanel" aria-labelledby="tab-meetings" style="display:none;">
     <h2>Meeting Assistant</h2>
     <p>Upload a meeting transcript to generate a structured meeting report.</p>
     
@@ -4122,11 +4140,31 @@ def chat_page():
         }
 
         function showAuthenticatedApp() {
+            document.getElementById("startup-screen").style.display = "none";
             document.getElementById("auth-screen").style.display = "none";
             document.getElementById("app-content").style.display = "block";
         }
 
+        function switchAppTab(section) {
+            const sections = {
+                data: document.getElementById("data-analysis"),
+                gmail: document.getElementById("gmail-assistant"),
+                meetings: document.getElementById("meeting-assistant")
+            };
+            const tabs = {
+                data: document.getElementById("tab-data"),
+                gmail: document.getElementById("tab-gmail"),
+                meetings: document.getElementById("tab-meetings")
+            };
+            Object.keys(sections).forEach(function(key) {
+                sections[key].style.display = key === section ? "block" : "none";
+                tabs[key].classList.toggle("active", key === section);
+                tabs[key].setAttribute("aria-selected", key === section ? "true" : "false");
+            });
+        }
+
         function showLoginScreen(message = "") {
+            document.getElementById("startup-screen").style.display = "none";
             document.getElementById("app-content").style.display = "none";
             document.getElementById("auth-screen").style.display = "flex";
             if (message) setAuthMessage(message, true);
@@ -4137,7 +4175,7 @@ def chat_page():
             const isLogin = mode === "login";
             document.getElementById("auth-description").textContent = isLogin
                 ? "Log in to continue to your workspace."
-                : "Create an account to use Demekaa AI Data Analyst.";
+                : "Create an account to use D-Assist.";
             document.getElementById("auth-submit").textContent = isLogin ? "Log In" : "Create Account";
             document.getElementById("auth-toggle").textContent = isLogin
                 ? "Create an account"
