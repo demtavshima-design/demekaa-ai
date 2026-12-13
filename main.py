@@ -5211,8 +5211,8 @@ async function addInvitationToCalendar(meeting, messageId, button) {
         }
         let promptText = "No overlapping calendar events were found. Add '" + payload.title + "' to Google Calendar?";
         if (data.status === "possible_conflict") {
-            const conflicts = (data.conflicts || []).map(item => "- " + (item.title || "Existing event") + " (" + (item.start || "time unavailable") + ")").join("\n");
-            promptText = "Potential calendar conflicts:\n" + conflicts + "\n\nDo you still want to add '" + payload.title + "'?";
+            const conflicts = (data.conflicts || []).map(item => "- " + (item.title || "Existing event") + " (" + (item.start || "time unavailable") + ")").join("\\n");
+            promptText = "Potential calendar conflicts:\\n" + conflicts + "\\n\\nDo you still want to add '" + payload.title + "'?";
         }
         if (!window.confirm(promptText)) {
             resultBox.textContent = "Not added. Your calendar was left unchanged.";
