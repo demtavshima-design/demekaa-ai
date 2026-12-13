@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from urllib.request import urlopen
 from urllib.request import Request as URLRequest
 import base64
+import hashlib
 import secrets
 import time
 from urllib.parse import urlencode
@@ -92,6 +93,109 @@ def get_current_user(request: Request):
             status_code=401,
             detail="Your login session could not be verified. Please log in again."
         )
+
+@app.get("/auth/google/login")
+def google_app_login(request: Request):
+    """Start Google sign-in through Supabase without changing Google service connections."""
+    supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    if not supabase_url or not os.getenv("SUPABASE_KEY"):
+        raise HTTPException(status_code=500, detail="Supabase credentials are missing.")
+
+    # PKCE binds the authorization callback to the browser that started sign-in.
+    code_verifier = secrets.token_urlsafe(64)
+    code_challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(code_verifier.encode("utf-8")).digest()
+    ).rstrip(b"=").decode("ascii")
+
+    request.session["app_google_code_verifier"] = code_verifier
+    redirect_to = "https://demekaa-ai.onrender.com/auth/google/app-callback"
+    params = urlencode({
+        "provider": "google",
+        "redirect_to": redirect_to,
+        "apikey": os.getenv("SUPABASE_KEY"),
+        "code_challenge": code_challenge,
+        "code_challenge_method": "s256"
+    })
+    return RedirectResponse(f"{supabase_url}/auth/v1/authorize?{params}", status_code=302)
+
+
+@app.get("/auth/google/app-callback")
+def google_app_callback(request: Request):
+    """Exchange Supabase's PKCE code and establish the app's normal login cookies."""
+    auth_code = request.query_params.get("code")
+    oauth_error = request.query_params.get("error_description") or request.query_params.get("error")
+    code_verifier = request.session.pop("app_google_code_verifier", None)
+
+    if oauth_error:
+        return HTMLResponse(
+            "Google sign-in was not completed. Please return to the app and try again.",
+            status_code=400
+        )
+
+    if not auth_code or not code_verifier:
+        return HTMLResponse(
+            "Google sign-in could not be completed. Please return to the app and try again.",
+            status_code=400
+        )
+
+    supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    supabase_key = os.getenv("SUPABASE_KEY")
+    if not supabase_url or not supabase_key:
+        raise HTTPException(status_code=500, detail="Supabase credentials are missing.")
+
+    token_url = f"{supabase_url}/auth/v1/token?grant_type=pkce"
+    payload = json.dumps({
+        "auth_code": auth_code,
+        "code_verifier": code_verifier
+    }).encode("utf-8")
+    token_request = URLRequest(
+        token_url,
+        data=payload,
+        headers={
+            "apikey": supabase_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        method="POST"
+    )
+
+    try:
+        with urlopen(token_request, timeout=30) as token_response:
+            token_data = json.loads(token_response.read().decode("utf-8"))
+
+        access_token = token_data.get("access_token")
+        refresh_token = token_data.get("refresh_token")
+        if not access_token or not refresh_token:
+            raise ValueError("Supabase did not return a complete login session.")
+
+        redirect_response = RedirectResponse("/app", status_code=303)
+        redirect_response.set_cookie(
+            key="da_access_token",
+            value=access_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=int(token_data.get("expires_in") or 3600),
+            path="/"
+        )
+        redirect_response.set_cookie(
+            key="da_refresh_token",
+            value=refresh_token,
+            httponly=True,
+            secure=True,
+            samesite="lax",
+            max_age=60 * 60 * 24 * 30,
+            path="/"
+        )
+        return redirect_response
+
+    except Exception as e:
+        print("App Google sign-in error:", str(e))
+        return HTMLResponse(
+            "Google sign-in failed. Please return to the app and try again.",
+            status_code=401
+        )
+
 
 @app.get("/auth/me")
 def check_current_user(current_user=Depends(get_current_user)):
@@ -3838,6 +3942,14 @@ def chat_page():
                     <input id="auth-password" type="password" autocomplete="current-password" minlength="6" required>
                     <button id="auth-submit" type="submit">Log In</button>
                 </form>
+                <div style="display:flex; align-items:center; gap:10px; margin:14px 0;">
+                    <span style="flex:1; height:1px; background:#ddd;"></span>
+                    <span style="color:#666; font-size:13px;">OR</span>
+                    <span style="flex:1; height:1px; background:#ddd;"></span>
+                </div>
+                <button type="button" onclick="window.location.href='/auth/google/login'" style="background:#fff; color:#183b56; border:1px solid #cbd5e1;">
+                    Continue with Google
+                </button>
                 <p id="auth-message" role="status" aria-live="polite"></p>
                 <p><a href="#" id="auth-toggle">Create an account</a></p>
             </div>
