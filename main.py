@@ -4317,16 +4317,33 @@ def chat_page():
             }
         });
 
-        async function checkAuthSession() {
+        // Keep startup from remaining visible forever if the session service is slow.
+        async function fetchAuthWithTimeout(url, options = {}, timeoutMs = 12000) {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
             try {
-                let response = await fetch("/auth/me", { credentials: "same-origin" });
+                return await fetch(url, {
+                    ...options,
+                    signal: controller.signal,
+                    credentials: "same-origin"
+                });
+            } finally {
+                clearTimeout(timeoutId);
+            }
+        }
+
+        let authCheckStarted = false;
+        async function checkAuthSession() {
+            if (authCheckStarted) return;
+            authCheckStarted = true;
+            try {
+                let response = await fetchAuthWithTimeout("/auth/me");
                 if (response.status === 401) {
-                    const refresh = await fetch("/auth/refresh", {
-                        method: "POST",
-                        credentials: "same-origin"
+                    const refresh = await fetchAuthWithTimeout("/auth/refresh", {
+                        method: "POST"
                     });
                     if (refresh.ok) {
-                        response = await fetch("/auth/me", { credentials: "same-origin" });
+                        response = await fetchAuthWithTimeout("/auth/me");
                     }
                 }
                 if (response.ok) {
@@ -4335,7 +4352,7 @@ def chat_page():
                     showLoginScreen();
                 }
             } catch (error) {
-                showLoginScreen("Unable to verify your session. Please check your connection.");
+                showLoginScreen("Unable to verify your session. Please log in again or check your connection.");
             }
         }
 
@@ -4352,7 +4369,11 @@ def chat_page():
             }
         }
 
-        document.addEventListener("DOMContentLoaded", checkAuthSession);
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", checkAuthSession, { once: true });
+        } else {
+            checkAuthSession();
+        }
         
 async function uploadFile() {
     const fileInput = document.getElementById("file");
