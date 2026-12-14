@@ -95,7 +95,6 @@ def get_current_user(request: Request):
             detail="Your login session could not be verified. Please log in again."
         )
 
-
 class PushSubscriptionRequest(BaseModel):
     subscription: dict
 
@@ -193,7 +192,7 @@ def send_push_to_user(user_id: str, request: Request, title: str, body: str, url
     except Exception as error:
         # A notification failure must never break Gmail meeting extraction.
         print("Push notification error:", str(error))
-        
+
 @app.get("/auth/google/login")
 def google_app_login(request: Request):
     """Start Google sign-in through Supabase without changing Google service connections."""
@@ -224,12 +223,7 @@ def google_app_callback(request: Request):
     """Exchange Supabase's PKCE code and establish the app's normal login cookies."""
     auth_code = request.query_params.get("code")
     oauth_error = request.query_params.get("error_description") or request.query_params.get("error")
-    code_verifier = request.session.get("app_google_code_verifier")
-    print("Google callback check:", {
-    "has_code": bool(auth_code),
-    "has_verifier": bool(code_verifier),
-    "has_oauth_error": bool(oauth_error)
-})
+    code_verifier = request.session.pop("app_google_code_verifier", None)
 
     if oauth_error:
         return HTMLResponse(
@@ -264,7 +258,7 @@ def google_app_callback(request: Request):
         method="POST"
     )
 
-        try:
+    try:
         with urlopen(token_request, timeout=30) as token_response:
             token_data = json.loads(token_response.read().decode("utf-8"))
 
@@ -294,15 +288,19 @@ def google_app_callback(request: Request):
         )
         return redirect_response
 
-        except Exception as e:
+    except Exception as e:
         print("App Google sign-in error:", str(e))
         if hasattr(e, "read"):
-            print("Supabase error response:", e.read().decode("utf-8", errors="replace"))
-
+            try:
+                error_body = e.read().decode("utf-8", errors="replace")
+                print("Supabase error response:", error_body[:2000])
+            except Exception:
+                pass
         return HTMLResponse(
             "Google sign-in failed. Please return to the app and try again.",
             status_code=401
         )
+
 
 @app.get("/auth/me")
 def check_current_user(current_user=Depends(get_current_user)):
