@@ -4134,10 +4134,20 @@ def chat_page():
         </div>
         <style>
             @keyframes dassist-loading { from { transform:translateX(-35%); } to { transform:translateX(145%); } }
-            .app-tabs { display:flex; gap:8px; flex-wrap:wrap; max-width:1050px; margin:18px auto; }
+            .app-tabs { display:flex; gap:8px; flex-wrap:wrap; max-width:1050px; margin:18px auto; padding-bottom:72px; }
             .app-tab { width:auto; flex:1 1 150px; margin:0; padding:12px 14px; background:#e2e8f0; color:#183b56; border:1px solid #cbd5e1; font-weight:600; }
             .app-tab.active { background:#183b56; color:white; border-color:#183b56; }
-            @media (max-width:600px) { body { padding:10px; } .app-tab { flex-basis:100%; } }
+            .settings-launcher { position:fixed; right:18px; bottom:18px; z-index:9998; width:54px; height:54px; border-radius:50%; padding:0; margin:0; display:flex; align-items:center; justify-content:center; background:#183b56; color:#fff; box-shadow:0 5px 18px rgba(0,0,0,.22); }
+            .settings-launcher svg { width:25px; height:25px; }
+            body[data-theme="dark"] { background:#101827; color:#e5e7eb; }
+            body[data-theme="dark"] .container { background:#1f2937; color:#e5e7eb; border:1px solid #374151; }
+            body[data-theme="dark"] h2, body[data-theme="dark"] h3, body[data-theme="dark"] label { color:#e5e7eb; }
+            body[data-theme="dark"] #chat, body[data-theme="dark"] input, body[data-theme="dark"] textarea, body[data-theme="dark"] select { background:#111827; color:#f9fafb; border-color:#4b5563; }
+            body[data-theme="dark"] .app-tab { background:#263449; color:#e5e7eb; border-color:#475569; }
+            body[data-theme="dark"] .app-tab.active { background:#2563eb; color:white; }
+            body[data-theme="dark"] #settings-panel section { background:#111827; border-color:#475569 !important; }
+            body[data-theme="light"] { background:#f4f6f8; color:#172033; }
+            @media (max-width:600px) { body { padding:10px 10px 82px; } .app-tab { flex-basis:100%; } .settings-launcher { right:16px; bottom:16px; } }
         </style>
 
         <!-- LOGIN / SIGNUP SCREEN -->
@@ -4173,7 +4183,6 @@ def chat_page():
             <button type="button" class="app-tab active" id="tab-data" role="tab" aria-selected="true" onclick="switchAppTab('data')">Data Analysis</button>
             <button type="button" class="app-tab" id="tab-gmail" role="tab" aria-selected="false" onclick="switchAppTab('gmail')">Gmail Assistant</button>
             <button type="button" class="app-tab" id="tab-meetings" role="tab" aria-selected="false" onclick="switchAppTab('meetings')">Meetings &amp; Transcripts</button>
-            <button type="button" class="app-tab" id="tab-settings" role="tab" aria-selected="false" onclick="switchAppTab('settings')">Settings</button>
         </div>
         <div class="container" id="data-analysis">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
@@ -4321,9 +4330,19 @@ def chat_page():
 </div>
 <!-- END MEETING ASSISTANT -->
 
-<div class="container" id="settings-panel" role="tabpanel" aria-labelledby="tab-settings" style="display:none;">
-    <h2>Settings</h2>
-    <p>Manage your D-Assist account and device preferences.</p>
+<div class="container" id="settings-panel" role="tabpanel" style="display:none;">
+    <div style="display:flex;align-items:center;gap:12px;">
+      <button type="button" onclick="returnToApp()" aria-label="Back to app" style="width:42px;flex:0 0 42px;padding:10px;margin:0;background:#64748b;">←</button>
+      <div><h2 style="margin:0;">Settings</h2><p style="margin:5px 0 0;">Manage your app and account preferences.</p></div>
+    </div>
+    <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:18px 0;">
+        <h3 style="margin-top:0;">Appearance</h3>
+        <label for="appearance-mode">Choose how D-Assist looks</label>
+        <select id="appearance-mode" onchange="setAppearance(this.value)" style="width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:8px;margin-top:8px;">
+          <option value="default">Default (follow device)</option><option value="light">Light mode</option><option value="dark">Dark mode</option>
+        </select>
+        <p style="font-size:13px;color:#64748b;">Your choice is saved on this device.</p>
+    </section>
     <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
         <h3 style="margin-top:0;">Phone notifications</h3>
         <p id="settings-push-status" role="status" aria-live="polite">Checking notification status...</p>
@@ -4331,12 +4350,19 @@ def chat_page():
         <button type="button" id="settings-refresh-push" onclick="refreshPushSettingsStatus()" style="background:#64748b;">Refresh notification status</button>
     </section>
     <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+        <h3 style="margin-top:0;">Google connections</h3>
+        <p>Manage Gmail and Google Calendar connections from the Gmail Assistant section.</p>
+        <button type="button" onclick="switchAppTab('gmail')">Open Gmail Assistant</button>
+    </section>
+    <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
         <h3 style="margin-top:0;">Account</h3>
-        <p>You're signed in to D-Assist. Sign out securely from this device.</p>
+        <p>Sign out securely from this device.</p>
         <button type="button" onclick="logOut()" style="background:#b42318;">Log Out</button>
     </section>
-    <p style="color:#64748b;font-size:13px;">Google connection management remains in the Gmail Assistant section.</p>
 </div>
+<button type="button" class="settings-launcher" id="settings-launcher" onclick="switchAppTab('settings')" aria-label="Open settings" title="Settings">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-1.7 2.94-.08-.02a1.7 1.7 0 0 0-1.72.5l-.06.06h-3.4l-.03-.08a1.7 1.7 0 0 0-1.35-1.15 1.7 1.7 0 0 0-1.43.52l-.06.06-2.94-1.7.02-.08a1.7 1.7 0 0 0-.5-1.72l-.06-.06v-3.4l.08-.03a1.7 1.7 0 0 0 1.15-1.35 1.7 1.7 0 0 0-.52-1.43l-.06-.06 1.7-2.94.08.02a1.7 1.7 0 0 0 1.72-.5l.06-.06h3.4l.03.08a1.7 1.7 0 0 0 1.35 1.15 1.7 1.7 0 0 0 1.43-.52l.06-.06 2.94 1.7-.02.08a1.7 1.7 0 0 0 .5 1.72l.06.06v3.4z"/></svg>
+</button>
 
         </div>
 
@@ -4380,20 +4406,48 @@ def chat_page():
             const tabs = {
                 data: document.getElementById("tab-data"),
                 gmail: document.getElementById("tab-gmail"),
-                meetings: document.getElementById("tab-meetings"),
-                settings: document.getElementById("tab-settings")
+                meetings: document.getElementById("tab-meetings")
             };
             Object.keys(sections).forEach(function(key) {
                 sections[key].style.display = key === section ? "block" : "none";
-                tabs[key].classList.toggle("active", key === section);
-                tabs[key].setAttribute("aria-selected", key === section ? "true" : "false");
+                if (tabs[key]) {
+                    tabs[key].classList.toggle("active", key === section);
+                    tabs[key].setAttribute("aria-selected", key === section ? "true" : "false");
+                }
             });
+            const launcher = document.getElementById("settings-launcher");
+            if (launcher) launcher.style.display = section === "settings" ? "none" : "flex";
             if (section === "gmail") {
                 loadMeetingInvitations();
             }
             if (section === "settings") {
                 refreshPushSettingsStatus();
             }
+        }
+
+        function returnToApp() {
+            switchAppTab("data");
+        }
+
+        function setAppearance(mode) {
+            const selected = ["light", "dark", "default"].includes(mode) ? mode : "default";
+            if (selected === "default") localStorage.removeItem("dassist-appearance");
+            else localStorage.setItem("dassist-appearance", selected);
+            applyAppearance();
+        }
+
+        function applyAppearance() {
+            const saved = localStorage.getItem("dassist-appearance") || "default";
+            document.body.setAttribute("data-theme", saved === "default" ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : saved);
+            const selector = document.getElementById("appearance-mode");
+            if (selector) selector.value = saved;
+        }
+        applyAppearance();
+        if (window.matchMedia) {
+            const appearanceQuery = window.matchMedia("(prefers-color-scheme: dark)");
+            if (appearanceQuery.addEventListener) appearanceQuery.addEventListener("change", () => {
+                if ((localStorage.getItem("dassist-appearance") || "default") === "default") applyAppearance();
+            });
         }
 
         function showLoginScreen(message = "") {
@@ -5387,7 +5441,6 @@ async function addInvitationToCalendar(meeting, messageId, button) {
 }
 
 // Push notifications: the user enables permission with a clear button tap.
-let daPushRegistrationPromise = null;
 let daPushSetupStarted = false;
 
 function base64UrlToUint8Array(value) {
@@ -5439,11 +5492,39 @@ async function getDAShPushRegistration() {
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
         throw new Error("This browser does not support web push notifications.");
     }
-    if (!daPushRegistrationPromise) {
-        daPushRegistrationPromise = navigator.serviceWorker.register("/static/sw.js")
-            .then(() => navigator.serviceWorker.ready);
+    // Verify the worker file is reachable before asking Chrome to install it.
+    const workerCheck = await fetch("/static/sw.js", { cache: "no-store", credentials: "same-origin" });
+    if (!workerCheck.ok) throw new Error("The notification worker file could not be loaded (HTTP " + workerCheck.status + "). Check that static/sw.js is deployed.");
+    const workerText = await workerCheck.text();
+    if (!workerText || workerText.toLowerCase().includes("<html")) throw new Error("The notification worker URL returned a page instead of JavaScript. Check the /static/sw.js file path.");
+
+    let registration;
+    try {
+        registration = await navigator.serviceWorker.register("/static/sw.js", { updateViaCache: "none" });
+    } catch (error) {
+        throw new Error("Chrome could not register /static/sw.js: " + (error.message || error));
     }
-    return await daPushRegistrationPromise;
+    try { await registration.update(); } catch (e) { console.warn("Service worker update check skipped:", e); }
+
+    if (registration.active) return registration;
+    const worker = registration.installing || registration.waiting;
+    if (worker) {
+        await new Promise((resolve, reject) => {
+            const timeoutId = window.setTimeout(() => reject(new Error("The notification worker did not activate. Check static/sw.js for a JavaScript error, then reload.")), 15000);
+            const finish = () => {
+                if (worker.state === "activated") { window.clearTimeout(timeoutId); resolve(); }
+                else if (worker.state === "redundant") { window.clearTimeout(timeoutId); reject(new Error("Chrome rejected the notification worker. Check the JavaScript in static/sw.js.")); }
+            };
+            worker.addEventListener("statechange", finish);
+            finish();
+        });
+        if (registration.active) return registration;
+    }
+    // `ready` can wait forever when no active worker controls the page, so bound it.
+    return await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => window.setTimeout(() => reject(new Error("The notification worker registered but never became active. Reload the app and check static/sw.js.")), 10000))
+    ]);
 }
 
 async function saveDAShPushSubscription(registration) {
@@ -5511,10 +5592,7 @@ async function enableDAShPushNotifications(buttonOverride) {
         if (permission !== "granted") throw new Error("Notification permission was not granted. Allow notifications for this site in Chrome settings.");
 
         updateStage("Registering service worker...");
-        const registration = await Promise.race([
-            getDAShPushRegistration(),
-            new Promise((_, reject) => window.setTimeout(() => reject(new Error("Service worker registration timed out. Refresh the page and try again.")), 20000))
-        ]);
+        const registration = await getDAShPushRegistration();
 
         updateStage("Loading notification security key...");
         const keyResponse = await fetch("/push/public-key", { credentials: "same-origin" });
@@ -5576,20 +5654,7 @@ async function initializePushNotifications() {
     }
 }
 
-// Register the worker as soon as the page loads; permission is requested only
-// after the user taps the enable button (never unexpectedly on page load).
-if ("serviceWorker" in navigator) {
-    daPushRegistrationPromise = navigator.serviceWorker.register("/static/sw.js")
-        .then(() => {
-            console.log("Demekaa AI service worker registered.");
-            return navigator.serviceWorker.ready;
-        })
-        .catch((error) => {
-            daPushRegistrationPromise = null;
-            console.error("Service worker registration failed:", error);
-            throw error;
-        });
-}
+// Service worker registration now starts only when the user enables notifications.
         </script>
     </body>
     </html>
