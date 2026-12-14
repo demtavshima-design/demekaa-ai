@@ -4346,6 +4346,9 @@ def chat_page():
             if (requestedTab === "gmail") {
                 switchAppTab("gmail");
             }
+
+            // Register this signed-in device for meeting-approval push alerts.
+            initializePushNotifications();
         }
 
         function switchAppTab(section) {
@@ -5359,15 +5362,152 @@ async function addInvitationToCalendar(meeting, messageId, button) {
     }
 }
 
-if ("serviceWorker" in navigator) {
-    window.addEventListener("load", async () => {
-        try {
-            await navigator.serviceWorker.register("/static/sw.js");
-            console.log("Demekaa AI service worker registered.");
-        } catch (error) {
-            console.error("Service worker registration failed:", error);
-        }
+// Push notifications: the user enables permission with a clear button tap.
+let daPushRegistrationPromise = null;
+let daPushSetupStarted = false;
+
+function base64UrlToUint8Array(value) {
+    const padding = "=".repeat((4 - value.length % 4) % 4);
+    const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
+    const raw = window.atob(base64);
+    const output = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i);
+    return output;
+}
+
+function getPushNotice() {
+    let notice = document.getElementById("da-push-notice");
+    if (notice) return notice;
+
+    notice = document.createElement("div");
+    notice.id = "da-push-notice";
+    notice.style.cssText = "position:fixed;z-index:99999;right:16px;bottom:16px;max-width:340px;width:calc(100% - 32px);padding:14px;background:#ffffff;color:#172033;border:1px solid #d8dee9;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.18);font:14px/1.45 Arial,sans-serif;display:none;";
+
+    const message = document.createElement("div");
+    message.id = "da-push-message";
+    message.textContent = "Get phone notifications when D-Assist finds a meeting that needs your approval.";
+    message.style.marginBottom = "10px";
+
+    const button = document.createElement("button");
+    button.id = "da-enable-push";
+    button.type = "button";
+    button.textContent = "Enable phone notifications";
+    button.style.cssText = "background:#155eef;color:#fff;border:0;border-radius:8px;padding:10px 13px;font-weight:600;cursor:pointer;width:100%;";
+    button.addEventListener("click", enableDAShPushNotifications);
+
+    notice.appendChild(message);
+    notice.appendChild(button);
+    document.body.appendChild(notice);
+    return notice;
+}
+
+function setPushNotice(message, showButton) {
+    const notice = getPushNotice();
+    document.getElementById("da-push-message").textContent = message;
+    document.getElementById("da-enable-push").style.display = showButton ? "block" : "none";
+    notice.style.display = "block";
+    if (!showButton) {
+        window.setTimeout(() => { notice.style.display = "none"; }, 5000);
+    }
+}
+
+async function getDAShPushRegistration() {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        throw new Error("This browser does not support web push notifications.");
+    }
+    if (!daPushRegistrationPromise) {
+        daPushRegistrationPromise = navigator.serviceWorker.register("/static/sw.js")
+            .then(() => navigator.serviceWorker.ready);
+    }
+    return await daPushRegistrationPromise;
+}
+
+async function saveDAShPushSubscription(registration) {
+    const keyResponse = await fetch("/push/public-key", { credentials: "same-origin" });
+    const keyData = await keyResponse.json();
+    if (!keyResponse.ok || !keyData.public_key) {
+        throw new Error(keyData.detail || "Could not load the notification security key.");
+    }
+
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: base64UrlToUint8Array(keyData.public_key)
+        });
+    }
+
+    const saveResponse = await fetch("/push/subscribe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subscription: subscription.toJSON() })
     });
+    const saveData = await saveResponse.json();
+    if (!saveResponse.ok) {
+        throw new Error(saveData.detail || "D-Assist could not save this phone's notification subscription.");
+    }
+    return saveData;
+}
+
+async function enableDAShPushNotifications() {
+    const button = document.getElementById("da-enable-push");
+    if (button) { button.disabled = true; button.textContent = "Enabling..."; }
+    try {
+        if (!("Notification" in window)) throw new Error("This browser does not support notifications.");
+        const permission = await Notification.requestPermission();
+        if (permission !== "granted") {
+            setPushNotice("Notifications are not enabled. Allow notifications for this site in Chrome settings, then try again.", true);
+            return;
+        }
+        const registration = await getDAShPushRegistration();
+        await saveDAShPushSubscription(registration);
+        setPushNotice("Phone notifications are enabled. D-Assist will alert you when a meeting needs your approval.", false);
+    } catch (error) {
+        console.error("D-Assist push setup failed:", error);
+        setPushNotice("Could not enable notifications: " + error.message, true);
+    } finally {
+        if (button) { button.disabled = false; button.textContent = "Try enabling again"; }
+    }
+}
+
+async function initializePushNotifications() {
+    if (daPushSetupStarted) return;
+    daPushSetupStarted = true;
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+        console.warn("This browser does not support D-Assist web push notifications.");
+        return;
+    }
+
+    if (Notification.permission === "granted") {
+        try {
+            const registration = await getDAShPushRegistration();
+            await saveDAShPushSubscription(registration);
+            console.log("This device is registered for D-Assist push notifications.");
+        } catch (error) {
+            console.error("Could not register this device for push notifications:", error);
+            setPushNotice("D-Assist could not finish setting up phone notifications: " + error.message, true);
+        }
+    } else if (Notification.permission === "default") {
+        getPushNotice().style.display = "block";
+    } else {
+        console.warn("Notifications are blocked for this site in browser settings.");
+    }
+}
+
+// Register the worker as soon as the page loads; permission is requested only
+// after the user taps the enable button (never unexpectedly on page load).
+if ("serviceWorker" in navigator) {
+    daPushRegistrationPromise = navigator.serviceWorker.register("/static/sw.js")
+        .then(() => {
+            console.log("Demekaa AI service worker registered.");
+            return navigator.serviceWorker.ready;
+        })
+        .catch((error) => {
+            daPushRegistrationPromise = null;
+            console.error("Service worker registration failed:", error);
+            throw error;
+        });
 }
         </script>
     </body>
