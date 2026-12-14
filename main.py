@@ -294,13 +294,15 @@ def google_app_callback(request: Request):
         )
         return redirect_response
 
-    except Exception as e:
+       except Exception as e:
         print("App Google sign-in error:", str(e))
+        if hasattr(e, "read"):
+            print("Supabase error response:", e.read().decode("utf-8", errors="replace"))
+
         return HTMLResponse(
             "Google sign-in failed. Please return to the app and try again.",
             status_code=401
         )
-
 
 @app.get("/auth/me")
 def check_current_user(current_user=Depends(get_current_user)):
