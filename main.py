@@ -224,7 +224,7 @@ def google_app_callback(request: Request):
     """Exchange Supabase's PKCE code and establish the app's normal login cookies."""
     auth_code = request.query_params.get("code")
     oauth_error = request.query_params.get("error_description") or request.query_params.get("error")
-    code_verifier = request.session.pop("app_google_code_verifier", None)
+    code_verifier = request.session.get("app_google_code_verifier")
     print("Google callback check:", {
     "has_code": bool(auth_code),
     "has_verifier": bool(code_verifier),
