@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends, Response, BackgroundTasks
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
 from fastapi.responses import RedirectResponse
@@ -1744,6 +1744,60 @@ async def monitor_gmail_background(request: Request, background_tasks: Backgroun
 class MeetingApprovalAction(BaseModel):
     token: str
     action: str
+    meeting_data: dict | None = None
+
+
+@app.get("/meetings/approval/{token}")
+async def get_meeting_approval_details(
+    token: str,
+    current_user=Depends(get_current_user)
+):
+    """Return the pending meeting and its source email to the signed-in owner."""
+    if not token or len(token) < 30:
+        raise HTTPException(status_code=400, detail="Invalid meeting approval link.")
+
+    admin = get_supabase_admin()
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    result = (
+        admin.table("meeting_approvals")
+        .select("id,user_id,source_message_id,meeting_data,status,expires_at")
+        .eq("approval_token_hash", digest)
+        .eq("user_id", current_user.id)
+        .limit(1)
+        .execute()
+    )
+    if not result.data:
+        raise HTTPException(status_code=404, detail="This meeting approval was not found for your account.")
+
+    approval = result.data[0]
+    expires = datetime.fromisoformat(approval["expires_at"].replace("Z", "+00:00"))
+    if expires <= datetime.now(expires.tzinfo) and approval.get("status") == "pending":
+        admin.table("meeting_approvals").update({"status": "expired", "processed_at": datetime.utcnow().isoformat() + "Z"}).eq("id", approval["id"]).eq("user_id", current_user.id).execute()
+        approval["status"] = "expired"
+
+    email = {"id": approval.get("source_message_id"), "subject": "Source email unavailable", "from": "", "date": "", "body": ""}
+    try:
+        credentials = get_gmail_credentials(current_user.id)
+        if credentials and approval.get("source_message_id"):
+            service = build("gmail", "v1", credentials=credentials, cache_discovery=False)
+            message = service.users().messages().get(userId="me", id=approval["source_message_id"], format="full").execute()
+            payload = message.get("payload", {})
+            headers = payload.get("headers", [])
+            for header in headers:
+                name = (header.get("name") or "").lower()
+                if name == "subject": email["subject"] = header.get("value", "")
+                elif name == "from": email["from"] = header.get("value", "")
+                elif name == "date": email["date"] = header.get("value", "")
+            email["body"] = "\n".join(extract_gmail_body(payload))[:20000]
+    except Exception as exc:
+        print("Could not load source email for meeting approval:", str(exc))
+
+    return {
+        "status": approval.get("status"),
+        "meeting": approval.get("meeting_data") or {},
+        "email": email,
+        "expires_at": approval.get("expires_at")
+    }
 
 
 @app.post("/meetings/approval/action")
@@ -1765,6 +1819,15 @@ async def meeting_approval_action(data: MeetingApprovalAction):
         return {"status": "declined", "message": "Meeting declined. Nothing was added to Calendar."}
 
     meeting = approval.get("meeting_data") or {}
+    if data.meeting_data is not None:
+        # Accept only the meeting fields shown in the review screen.
+        allowed_fields = ("title", "date", "start_time", "end_time", "timezone", "meeting_link")
+        updated_meeting = dict(meeting)
+        for field in allowed_fields:
+            if field in data.meeting_data:
+                updated_meeting[field] = str(data.meeting_data[field] or "").strip()
+        meeting = updated_meeting
+        admin.table("meeting_approvals").update({"meeting_data": meeting}).eq("id", approval["id"]).eq("status", "pending").execute()
     try:
         title = str(meeting.get("title") or "Meeting")
         date_value = str(meeting.get("date") or "")
@@ -4801,14 +4864,139 @@ def chat_page():
             document.getElementById("auth-screen").style.display = "none";
             document.getElementById("app-content").style.display = "block";
 
-            const requestedTab = new URLSearchParams(window.location.search).get("tab");
-            if (["gmail", "meetings", "promises", "settings"].includes(requestedTab)) {
+            const params = new URLSearchParams(window.location.search);
+            const requestedTab = params.get("tab");
+            const approvalToken = params.get("approval_token");
+            if (approvalToken) {
+                switchAppTab("meetings");
+                loadMeetingApproval(approvalToken);
+            } else if (["gmail", "meetings", "promises", "settings"].includes(requestedTab)) {
                 switchAppTab(requestedTab);
             }
 
             // Register this signed-in device for meeting-approval push alerts.
             initializePushNotifications();
             refreshPushSettingsStatus();
+        }
+
+        async function loadMeetingApproval(token) {
+            const host = document.getElementById("meeting-assistant");
+            if (!host) return;
+            let panel = document.getElementById("meeting-approval-review");
+            if (!panel) {
+                panel = document.createElement("section");
+                panel.id = "meeting-approval-review";
+                panel.style.cssText = "border:2px solid #2563eb;border-radius:12px;padding:16px;margin:12px 0 20px;background:#eff6ff;color:#172033;";
+                host.insertBefore(panel, host.firstChild);
+            }
+            panel.textContent = "Loading the meeting and its source email...";
+            try {
+                const response = await fetch("/meetings/approval/" + encodeURIComponent(token), {credentials:"same-origin"});
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.detail || "Could not load this meeting approval.");
+                const meeting = data.meeting || {};
+                const email = data.email || {};
+                panel.innerHTML = "";
+                const heading = document.createElement("h3");
+                heading.textContent = "Review meeting invitation";
+                panel.appendChild(heading);
+                const state = document.createElement("p");
+                state.textContent = "Approval status: " + (data.status || "unknown");
+                panel.appendChild(state);
+                if (data.status !== "pending") {
+                    const note = document.createElement("p");
+                    note.textContent = data.status === "expired" ? "This approval has expired." : "This approval has already been processed.";
+                    panel.appendChild(note);
+                }
+                const sourceTitle = document.createElement("h4");
+                sourceTitle.textContent = "Source email";
+                panel.appendChild(sourceTitle);
+                const source = document.createElement("p");
+                source.style.whiteSpace = "pre-wrap";
+                source.textContent = "Subject: " + (email.subject || "Unavailable") + "\nFrom: " + (email.from || "Unavailable") + "\nDate: " + (email.date || "Unavailable");
+                panel.appendChild(source);
+                const emailBody = document.createElement("details");
+                const emailSummary = document.createElement("summary");
+                emailSummary.textContent = "View original email";
+                const emailText = document.createElement("pre");
+                emailText.style.cssText = "white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Arial,sans-serif;max-height:260px;overflow:auto;";
+                emailText.textContent = email.body || "The original email body is unavailable. You can still review the extracted meeting details below.";
+                emailBody.append(emailSummary, emailText);
+                panel.appendChild(emailBody);
+                const formTitle = document.createElement("h4");
+                formTitle.textContent = "Meeting details — check or correct before approval";
+                panel.appendChild(formTitle);
+                const fields = [
+                    ["title", "Meeting title", "text"],
+                    ["date", "Date", "date"],
+                    ["start_time", "Start time", "time"],
+                    ["end_time", "End time", "time"],
+                    ["timezone", "Timezone (IANA name)", "text"],
+                    ["meeting_link", "Meeting link", "url"]
+                ];
+                const controls = {};
+                fields.forEach(([key, labelText, type]) => {
+                    const label = document.createElement("label");
+                    label.textContent = labelText;
+                    label.style.cssText = "display:block;font-weight:600;margin-top:9px;";
+                    const input = document.createElement("input");
+                    input.type = type;
+                    input.value = meeting[key] && !["Not specified", "None", "null"].includes(String(meeting[key])) ? String(meeting[key]) : "";
+                    input.style.cssText = "width:100%;box-sizing:border-box;padding:10px;border:1px solid #94a3b8;border-radius:6px;margin:4px 0 8px;background:white;color:#172033;";
+                    if (key === "timezone") input.placeholder = "Example: Africa/Lagos — confirm from the invitation";
+                    label.appendChild(input);
+                    panel.appendChild(label);
+                    controls[key] = input;
+                });
+                const result = document.createElement("p");
+                result.style.whiteSpace = "pre-wrap";
+                panel.appendChild(result);
+                if (data.status === "pending") {
+                    const approve = document.createElement("button");
+                    approve.type = "button";
+                    approve.textContent = "Approve and add to Google Calendar";
+                    approve.style.cssText = "background:#187044;margin-top:8px;";
+                    const decline = document.createElement("button");
+                    decline.type = "button";
+                    decline.textContent = "Decline invitation";
+                    decline.style.cssText = "background:#b42318;margin-top:8px;";
+                    approve.addEventListener("click", async () => {
+                        const meetingData = {};
+                        fields.forEach(([key]) => meetingData[key] = controls[key].value.trim());
+                        if (!meetingData.title || !meetingData.date || !meetingData.start_time || !meetingData.end_time || !meetingData.timezone) {
+                            result.textContent = "Please complete the title, date, start time, end time and timezone. D-Assist will not guess missing details.";
+                            return;
+                        }
+                        approve.disabled = true; decline.disabled = true;
+                        result.textContent = "Checking details and adding the meeting to Google Calendar...";
+                        try {
+                            const actionResponse = await fetch("/meetings/approval/action", {method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({token,action:"approve",meeting_data:meetingData})});
+                            const actionData = await actionResponse.json();
+                            if (!actionResponse.ok) throw new Error(actionData.detail || "Approval failed.");
+                            result.textContent = actionData.message || "Approval request processed.";
+                            if (["approved", "already_added"].includes(actionData.status)) {
+                                state.textContent = "Approval status: approved";
+                                approve.remove(); decline.remove();
+                            } else { approve.disabled = false; decline.disabled = false; }
+                        } catch (error) { result.textContent = error.message; approve.disabled = false; decline.disabled = false; }
+                    });
+                    decline.addEventListener("click", async () => {
+                        if (!window.confirm("Decline this meeting invitation? It will not be added to Google Calendar.")) return;
+                        approve.disabled = true; decline.disabled = true;
+                        try {
+                            const actionResponse = await fetch("/meetings/approval/action", {method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({token,action:"decline"})});
+                            const actionData = await actionResponse.json();
+                            if (!actionResponse.ok) throw new Error(actionData.detail || "Decline failed.");
+                            result.textContent = actionData.message || "Meeting declined.";
+                            state.textContent = "Approval status: declined";
+                            approve.remove(); decline.remove();
+                        } catch (error) { result.textContent = error.message; approve.disabled = false; decline.disabled = false; }
+                    });
+                    panel.append(approve, decline);
+                }
+            } catch (error) {
+                panel.textContent = "Meeting approval could not be loaded: " + error.message;
+            }
         }
 
         function switchAppTab(section) {
