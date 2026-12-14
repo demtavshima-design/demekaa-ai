@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends, Response, BackgroundTasks
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
 from fastapi.responses import RedirectResponse
