@@ -4594,6 +4594,10 @@ def chat_page():
             body[data-theme="dark"] .app-tab.active { background:#2563eb; color:white; }
             body[data-theme="dark"] #settings-panel section { background:#111827; border-color:#475569 !important; }
             body[data-theme="light"] { background:#f4f6f8; color:#172033; }
+            .gmail-extraction-result { margin-top:12px; padding:12px; background:#f4f6f8; color:#172033; border:1px solid #cbd5e1; border-radius:8px; }
+            .gmail-extraction-result p, .gmail-extraction-result div { color:inherit; }
+            body[data-theme="dark"] .gmail-extraction-result { background:#111827 !important; color:#f9fafb !important; border-color:#475569 !important; }
+            body[data-theme="dark"] .gmail-extraction-result p, body[data-theme="dark"] .gmail-extraction-result div { color:#f9fafb !important; }
             @media (max-width:600px) { body { padding:10px 10px 82px; } .app-tab { flex-basis:100%; } .settings-launcher { right:16px; bottom:16px; } }
         </style>
 
@@ -5931,7 +5935,8 @@ async function loadMeetingInvitations() {
 
 async function extractGmailMeeting(messageId, card) {
     const resultBox = document.createElement("div");
-    resultBox.style.cssText = "margin-top:12px; padding:10px; background:#f4f6f8; border-radius:8px;";
+    resultBox.className = "gmail-extraction-result";
+    resultBox.style.cssText = "margin-top:12px; padding:12px; background:#f4f6f8; color:#172033; border:1px solid #cbd5e1; border-radius:8px;";
 
     resultBox.textContent = "Extracting meeting details with AI...";
     card.appendChild(resultBox);
@@ -5956,7 +5961,7 @@ async function extractGmailMeeting(messageId, card) {
 
         data.meetings.forEach(meeting => {
             const meetingCard = document.createElement("div");
-            meetingCard.style.cssText = "border-top:1px solid #ccc; padding:10px 0;";
+            meetingCard.style.cssText = "border-top:1px solid #94a3b8; padding:10px 0; color:inherit;";
 
             const details = document.createElement("p");
             details.textContent =
@@ -5968,6 +5973,7 @@ async function extractGmailMeeting(messageId, card) {
                 "\\nPlatform: " + (meeting.platform || "Not specified") +
                 "\\nMeeting link: " + (meeting.meeting_link || "Not provided");
             details.style.whiteSpace = "pre-wrap";
+            details.style.color = "inherit";
 
             const addButton = document.createElement("button");
             addButton.type = "button";
@@ -6054,6 +6060,14 @@ async function addInvitationToCalendar(meeting, messageId, button) {
 // Push notifications: the user enables permission with a clear button tap.
 let daPushSetupStarted = false;
 
+async function fetchDAShEndpoint(path, options, stage) {
+    try {
+        return await fetch(new URL(path, window.location.origin), options || {});
+    } catch (error) {
+        throw new Error(stage + " could not reach the D-Assist server. Check your connection and retry. (" + (error.message || error) + ")");
+    }
+}
+
 function base64UrlToUint8Array(value) {
     const padding = "=".repeat((4 - value.length % 4) % 4);
     const base64 = (value + padding).replace(/-/g, "+").replace(/_/g, "/");
@@ -6103,7 +6117,12 @@ async function getDAShPushRegistration() {
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
         throw new Error("This browser does not support web push notifications.");
     }
-    const workerCheck = await fetch("/sw.js", { cache: "no-store", credentials: "same-origin" });
+    let workerCheck;
+    try {
+        workerCheck = await fetchDAShEndpoint("/sw.js", { cache: "no-store", credentials: "same-origin" }, "Service worker loading");
+    } catch (error) {
+        throw new Error("Could not reach the notification worker. Check that the app is online, then retry. Details: " + (error.message || error));
+    }
     if (!workerCheck.ok) throw new Error("The notification worker could not be loaded (HTTP " + workerCheck.status + ").");
     const workerText = await workerCheck.text();
     if (!workerText || workerText.toLowerCase().includes("<html")) throw new Error("The /sw.js address did not return JavaScript.");
@@ -6111,7 +6130,6 @@ async function getDAShPushRegistration() {
     let registration;
     try {
         registration = await navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" });
-        await registration.update();
     } catch (error) {
         throw new Error("Chrome could not register the notification worker: " + (error.message || error));
     }
@@ -6126,7 +6144,7 @@ async function getDAShPushRegistration() {
 }
 
 async function saveDAShPushSubscription(registration) {
-    const keyResponse = await fetch("/push/public-key", { credentials: "same-origin" });
+    const keyResponse = await fetchDAShEndpoint("/push/public-key", { credentials: "same-origin", cache: "no-store" }, "Loading the notification security key");
     const keyData = await keyResponse.json();
     if (!keyResponse.ok || !keyData.public_key) {
         throw new Error(keyData.detail || "Could not load the notification security key.");
@@ -6140,12 +6158,12 @@ async function saveDAShPushSubscription(registration) {
         });
     }
 
-    const saveResponse = await fetch("/push/subscribe", {
+    const saveResponse = await fetchDAShEndpoint("/push/subscribe", {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ subscription: subscription.toJSON() })
-    });
+    }, "Saving the notification subscription");
     const saveData = await saveResponse.json();
     if (!saveResponse.ok) {
         throw new Error(saveData.detail || "D-Assist could not save this phone's notification subscription.");
@@ -6193,7 +6211,7 @@ async function enableDAShPushNotifications(buttonOverride) {
         const registration = await getDAShPushRegistration();
 
         updateStage("Loading notification security key...");
-        const keyResponse = await fetch("/push/public-key", { credentials: "same-origin" });
+        const keyResponse = await fetchDAShEndpoint("/push/public-key", { credentials: "same-origin", cache: "no-store" }, "Loading the notification security key");
         const keyData = await keyResponse.json();
         if (!keyResponse.ok || !keyData.public_key) throw new Error(keyData.detail || "Could not load the notification security key.");
 
@@ -6207,11 +6225,11 @@ async function enableDAShPushNotifications(buttonOverride) {
         }
 
         updateStage("Saving subscription to D-Assist...");
-        const saveResponse = await fetch("/push/subscribe", {
+        const saveResponse = await fetchDAShEndpoint("/push/subscribe", {
             method: "POST", credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ subscription: subscription.toJSON() })
-        });
+        }, "Saving the notification subscription");
         const saveData = await saveResponse.json();
         if (!saveResponse.ok) throw new Error(saveData.detail || "D-Assist could not save this phone's notification subscription.");
 
