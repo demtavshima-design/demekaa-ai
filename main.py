@@ -18,7 +18,7 @@ from openpyxl.chart import BarChart, LineChart, PieChart, Reference
 from openpyxl import load_workbook
 from google import genai
 from pydantic import BaseModel
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends, Response
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Depends, Response, BackgroundTasks
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from supabase import create_client, Client
@@ -1683,12 +1683,8 @@ def _extract_meetings_with_ai(subject, email_date, email_body):
     return json.loads(raw[a:b+1]).get("meetings", [])
 
 
-@app.post("/internal/monitor-gmail")
-async def monitor_gmail_background(request: Request):
-    expected = os.getenv("GMAIL_MONITOR_SECRET")
-    supplied = request.headers.get("Authorization", "")
-    if not expected or not secrets.compare_digest(supplied, "Bearer " + expected):
-        raise HTTPException(status_code=401, detail="Not authorised.")
+def _run_gmail_monitor_job():
+    """Run Gmail scanning after the cron request has already been acknowledged."""
     admin = get_supabase_admin()
     connected = admin.table("gmail_oauth_tokens").select("user_id").execute().data or []
     processed = created = notifications = errors = 0
@@ -1699,7 +1695,8 @@ async def monitor_gmail_background(request: Request):
             if not creds:
                 continue
             gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
-            listed = gmail.users().messages().list(userId="me", q='newer_than:2d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom}', maxResults=20).execute()
+            # Keep each run deliberately small so it does not overload the free Render instance.
+            listed = gmail.users().messages().list(userId="me", q='newer_than:2d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom}', maxResults=5).execute()
             for item in listed.get("messages", []):
                 msg_id = item["id"]
                 processed += 1
@@ -1720,7 +1717,6 @@ async def monitor_gmail_background(request: Request):
                     try:
                         admin.table("meeting_approvals").insert(row).execute()
                     except Exception as insert_error:
-                        # Unique constraint makes repeated cron runs safe.
                         print("Approval record skipped:", str(insert_error))
                         continue
                     created += 1
@@ -1730,7 +1726,18 @@ async def monitor_gmail_background(request: Request):
         except Exception as exc:
             errors += 1
             print("Gmail monitor failed for account", user_id, str(exc))
-    return {"status": "completed", "messages_checked": processed, "approvals_created": created, "push_notifications_sent": notifications, "account_errors": errors}
+    print("GMAIL_MONITOR_RESULT", json.dumps({"messages_checked": processed, "approvals_created": created, "push_notifications_sent": notifications, "account_errors": errors}))
+
+
+@app.post("/internal/monitor-gmail")
+async def monitor_gmail_background(request: Request, background_tasks: BackgroundTasks):
+    expected = os.getenv("GMAIL_MONITOR_SECRET")
+    supplied = request.headers.get("Authorization", "")
+    if not expected or not secrets.compare_digest(supplied, "Bearer " + expected):
+        raise HTTPException(status_code=401, detail="Not authorised.")
+    # Acknowledge cron immediately; Gmail and Gemini work continues in the background.
+    background_tasks.add_task(_run_gmail_monitor_job)
+    return {"status": "accepted", "message": "Gmail monitoring has started in the background."}
 
 
 class MeetingApprovalAction(BaseModel):
