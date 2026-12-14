@@ -1623,6 +1623,192 @@ Rules:
             detail=f"Meeting extraction failed: {str(error)}"
         )
 
+
+# --- Background Gmail meeting monitoring and one-tap approval ---
+def get_supabase_admin():
+    url = os.getenv("SUPABASE_URL")
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    if not url or not key:
+        raise RuntimeError("SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing.")
+    return create_client(url, key)
+
+
+def _admin_google_credentials(table_name, user_id, scopes, admin):
+    row = admin.table(table_name).select("credentials").eq("user_id", user_id).limit(1).execute()
+    if not row.data:
+        return None
+    creds = Credentials.from_authorized_user_info(row.data[0]["credentials"], scopes=scopes)
+    if creds.expired:
+        if not creds.refresh_token:
+            return None
+        creds.refresh(GoogleAuthRequest())
+        admin.table(table_name).upsert({"user_id": user_id, "credentials": json.loads(creds.to_json())}, on_conflict="user_id").execute()
+    return creds
+
+
+def _send_background_push(admin, user_id, title, body, token):
+    public_key = os.getenv("VAPID_PUBLIC_KEY")
+    private_key = os.getenv("VAPID_PRIVATE_KEY")
+    subject = os.getenv("VAPID_SUBJECT")
+    if not all([public_key, private_key, subject]):
+        print("Background push skipped: VAPID settings are incomplete.")
+        return 0
+    rows = admin.table("push_subscriptions").select("endpoint,subscription").eq("user_id", user_id).execute().data or []
+    sent = 0
+    payload = {"title": title, "body": body, "url": "/app", "approval_token": token}
+    for row in rows:
+        try:
+            webpush(subscription_info=row["subscription"], data=json.dumps(payload), vapid_private_key=private_key, vapid_claims={"sub": subject})
+            sent += 1
+        except WebPushException as exc:
+            print("Background push delivery failed:", str(exc))
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (404, 410):
+                admin.table("push_subscriptions").delete().eq("user_id", user_id).eq("endpoint", row["endpoint"]).execute()
+        except Exception as exc:
+            print("Background push error:", str(exc))
+    return sent
+
+
+def _extract_meetings_with_ai(subject, email_date, email_body):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    prompt = f"""You are Demekaa AI Meeting Assistant. Extract actual scheduled meetings or sessions from this email.\nEMAIL SUBJECT: {subject}\nEMAIL DATE: {email_date}\nEMAIL BODY: {email_body}\nReturn ONLY valid JSON: {{"meetings":[{{"title":"","date":"","start_time":"","end_time":null,"timezone":"","meeting_link":null,"platform":null}}]}}\nRules: Extract each distinct scheduled meeting. Use the meeting date, not email date. Exclude past events and general announcements. Date must be YYYY-MM-DD only if unambiguous, otherwise "Not specified". Times must be 24-hour HH:MM only if unambiguous. Use an IANA timezone only when reliable, otherwise "Not specified". Do not convert time zones or invent details. Missing end time/link must be null. Return an empty list if no actual scheduled meeting is found."""
+    result = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+    raw = (result.text or "").strip()
+    if raw.startswith("```"):
+        raw = raw.replace("```json", "", 1).replace("```", "").strip()
+    a, b = raw.find("{"), raw.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("AI did not return valid JSON")
+    return json.loads(raw[a:b+1]).get("meetings", [])
+
+
+@app.post("/internal/monitor-gmail")
+async def monitor_gmail_background(request: Request):
+    expected = os.getenv("GMAIL_MONITOR_SECRET")
+    supplied = request.headers.get("Authorization", "")
+    if not expected or not secrets.compare_digest(supplied, "Bearer " + expected):
+        raise HTTPException(status_code=401, detail="Not authorised.")
+    admin = get_supabase_admin()
+    connected = admin.table("gmail_oauth_tokens").select("user_id").execute().data or []
+    processed = created = notifications = errors = 0
+    for account in connected:
+        user_id = account.get("user_id")
+        try:
+            creds = _admin_google_credentials("gmail_oauth_tokens", user_id, ["https://www.googleapis.com/auth/gmail.readonly"], admin)
+            if not creds:
+                continue
+            gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
+            listed = gmail.users().messages().list(userId="me", q='newer_than:2d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom}', maxResults=20).execute()
+            for item in listed.get("messages", []):
+                msg_id = item["id"]
+                processed += 1
+                existing = admin.table("meeting_approvals").select("id").eq("user_id", user_id).eq("source_message_id", msg_id).limit(1).execute()
+                if existing.data:
+                    continue
+                full = gmail.users().messages().get(userId="me", id=msg_id, format="full").execute()
+                payload = full.get("payload", {})
+                headers = {h.get("name", "").lower(): h.get("value", "") for h in payload.get("headers", [])}
+                body = "\n".join(extract_gmail_body(payload))
+                if not body.strip():
+                    continue
+                meetings = _extract_meetings_with_ai(headers.get("subject", ""), headers.get("date", ""), body)
+                for idx, meeting in enumerate(meetings):
+                    token = secrets.token_urlsafe(36)
+                    digest = hashlib.sha256(token.encode()).hexdigest()
+                    row = {"user_id": user_id, "source_message_id": msg_id, "meeting_index": idx, "meeting_data": meeting, "approval_token_hash": digest, "status": "pending", "expires_at": (datetime.utcnow() + timedelta(hours=48)).isoformat() + "Z"}
+                    try:
+                        admin.table("meeting_approvals").insert(row).execute()
+                    except Exception as insert_error:
+                        # Unique constraint makes repeated cron runs safe.
+                        print("Approval record skipped:", str(insert_error))
+                        continue
+                    created += 1
+                    label = meeting.get("title") or headers.get("subject") or "Meeting invitation"
+                    date_label = meeting.get("date") or "date needs review"
+                    notifications += _send_background_push(admin, user_id, "Meeting approval required", f"{label} — {date_label}. Approve or decline before it is added to Calendar.", token)
+        except Exception as exc:
+            errors += 1
+            print("Gmail monitor failed for account", user_id, str(exc))
+    return {"status": "completed", "messages_checked": processed, "approvals_created": created, "push_notifications_sent": notifications, "account_errors": errors}
+
+
+class MeetingApprovalAction(BaseModel):
+    token: str
+    action: str
+
+
+@app.post("/meetings/approval/action")
+async def meeting_approval_action(data: MeetingApprovalAction):
+    if data.action not in ("approve", "decline") or not data.token or len(data.token) < 30:
+        raise HTTPException(status_code=400, detail="Invalid approval action.")
+    admin = get_supabase_admin()
+    digest = hashlib.sha256(data.token.encode()).hexdigest()
+    result = admin.table("meeting_approvals").select("*").eq("approval_token_hash", digest).eq("status", "pending").limit(1).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="This approval link is invalid or has already been used.")
+    approval = result.data[0]
+    expires = datetime.fromisoformat(approval["expires_at"].replace("Z", "+00:00"))
+    if expires <= datetime.now(expires.tzinfo):
+        admin.table("meeting_approvals").update({"status": "expired", "processed_at": datetime.utcnow().isoformat() + "Z"}).eq("id", approval["id"]).execute()
+        raise HTTPException(status_code=410, detail="This meeting approval has expired. Open D-Assist to review it.")
+    if data.action == "decline":
+        admin.table("meeting_approvals").update({"status": "declined", "processed_at": datetime.utcnow().isoformat() + "Z"}).eq("id", approval["id"]).eq("status", "pending").execute()
+        return {"status": "declined", "message": "Meeting declined. Nothing was added to Calendar."}
+
+    meeting = approval.get("meeting_data") or {}
+    try:
+        title = str(meeting.get("title") or "Meeting")
+        date_value = str(meeting.get("date") or "")
+        start_value = str(meeting.get("start_time") or "")
+        end_value = str(meeting.get("end_time") or "")
+        tz_value = str(meeting.get("timezone") or "")
+        if date_value == "Not specified" or start_value == "Not specified" or end_value in ("", "None", "Not specified") or tz_value in ("", "Not specified"):
+            return {"status": "needs_review", "message": "The email did not contain a complete date, start time, end time and timezone. Open D-Assist to review the details; nothing was added."}
+        tz = ZoneInfo(tz_value)
+        day = datetime.strptime(date_value, "%Y-%m-%d").date()
+        start = datetime.combine(day, datetime.strptime(start_value, "%H:%M").time(), tzinfo=tz)
+        end = datetime.combine(day, datetime.strptime(end_value, "%H:%M").time(), tzinfo=tz)
+        if end <= start:
+            raise ValueError("End time must be after start time")
+    except Exception:
+        return {"status": "needs_review", "message": "Meeting details need review before adding to Calendar. Nothing was added."}
+
+    cal_creds = _admin_google_credentials("calendar_oauth_tokens", approval["user_id"], ["https://www.googleapis.com/auth/calendar.events.owned"], admin)
+    if not cal_creds:
+        return {"status": "needs_review", "message": "Google Calendar is not connected or needs reconnection. Open D-Assist; nothing was added."}
+    try:
+        calendar = build("calendar", "v3", credentials=cal_creds, cache_discovery=False)
+        source_id = approval["source_message_id"]
+        duplicates = calendar.events().list(calendarId="primary", privateExtendedProperty=f"d_assist_message_id={source_id}", maxResults=10).execute().get("items", [])
+        if duplicates:
+            admin.table("meeting_approvals").update({"status": "approved", "processed_at": datetime.utcnow().isoformat() + "Z", "calendar_event_id": duplicates[0].get("id")}).eq("id", approval["id"]).execute()
+            return {"status": "already_added", "message": "This email's meeting is already in Google Calendar."}
+        overlaps = calendar.events().list(calendarId="primary", timeMin=start.isoformat(), timeMax=end.isoformat(), singleEvents=True, maxResults=100).execute().get("items", [])
+        conflicts = []
+        for ev in overlaps:
+            es = ev.get("start", {}).get("dateTime")
+            ee = ev.get("end", {}).get("dateTime")
+            if es and ee:
+                es_dt = datetime.fromisoformat(es.replace("Z", "+00:00"))
+                ee_dt = datetime.fromisoformat(ee.replace("Z", "+00:00"))
+                if es_dt < end and ee_dt > start:
+                    conflicts.append(ev.get("summary", "Existing event"))
+        if conflicts:
+            return {"status": "needs_review", "message": "There is a possible Calendar conflict: " + ", ".join(conflicts[:3]) + ". Open D-Assist to review; nothing was added."}
+        event = {"summary": title, "start": {"dateTime": start.isoformat(), "timeZone": tz_value}, "end": {"dateTime": end.isoformat(), "timeZone": tz_value}, "extendedProperties": {"private": {"d_assist_message_id": source_id}}}
+        link = meeting.get("meeting_link")
+        if link:
+            event["description"] = "Meeting link: " + str(link)
+            event["location"] = str(link)
+        created_event = calendar.events().insert(calendarId="primary", body=event).execute()
+        admin.table("meeting_approvals").update({"status": "approved", "processed_at": datetime.utcnow().isoformat() + "Z", "calendar_event_id": created_event.get("id")}).eq("id", approval["id"]).eq("status", "pending").execute()
+        return {"status": "approved", "message": "Approved. The meeting has been added to Google Calendar."}
+    except Exception as exc:
+        print("Calendar approval failed:", str(exc))
+        raise HTTPException(status_code=500, detail="Could not add the meeting to Calendar. Open D-Assist to review.")
+
+
 class CalendarEventRequest(BaseModel):
     title: str
     start_datetime: str
