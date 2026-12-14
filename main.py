@@ -1684,7 +1684,8 @@ def _extract_meetings_with_ai(subject, email_date, email_body):
 
 
 def _run_gmail_monitor_job():
-    """Run Gmail scanning after the cron request has already been acknowledged."""
+    """Run Gmail scanning and Promise Tracker reminders after cron acknowledgement."""
+    _run_promise_reminders()
     admin = get_supabase_admin()
     connected = admin.table("gmail_oauth_tokens").select("user_id").execute().data or []
     processed = created = notifications = errors = 0
@@ -4266,6 +4267,196 @@ def download_cleaned_dataset(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class PromiseCreateRequest(BaseModel):
+    commitment: str
+    responsible_person: str = ""
+    due_date: str = ""
+    source_type: str = "manual"
+    source_reference: str = ""
+    source_excerpt: str = ""
+    reminder_at: str = ""
+
+
+class PromiseUpdateRequest(BaseModel):
+    status: str = ""
+    commitment: str = ""
+    responsible_person: str = ""
+    due_date: str = ""
+    reminder_at: str = ""
+
+
+class PromiseExtractRequest(BaseModel):
+    source_text: str
+    source_type: str = "transcript"
+    source_reference: str = ""
+
+
+def _promise_due_status(row):
+    status = row.get("status", "pending")
+    if status == "pending" and row.get("due_date"):
+        try:
+            if datetime.fromisoformat(row["due_date"][:10]).date() < datetime.utcnow().date():
+                return "overdue"
+        except Exception:
+            pass
+    return status
+
+
+@app.get("/promises")
+async def list_promises(current_user=Depends(get_current_user)):
+    admin = get_supabase_admin()
+    rows = admin.table("promise_tracker").select("*").eq("user_id", current_user.id).order("created_at", desc=True).limit(300).execute().data or []
+    for row in rows:
+        row["display_status"] = _promise_due_status(row)
+    return {"promises": rows}
+
+
+@app.post("/promises")
+async def create_promise(data: PromiseCreateRequest, current_user=Depends(get_current_user)):
+    commitment = data.commitment.strip()
+    if not commitment:
+        raise HTTPException(status_code=400, detail="Enter the commitment before saving.")
+    if data.due_date:
+        try: datetime.fromisoformat(data.due_date[:10])
+        except Exception: raise HTTPException(status_code=400, detail="Use YYYY-MM-DD for the due date.")
+    row = {
+        "user_id": current_user.id,
+        "commitment": commitment,
+        "responsible_person": data.responsible_person.strip(),
+        "due_date": data.due_date[:10] or None,
+        "source_type": data.source_type,
+        "source_reference": data.source_reference.strip(),
+        "source_excerpt": data.source_excerpt.strip(),
+        "status": "pending",
+        "reminder_at": data.reminder_at or None
+    }
+    result = get_supabase_admin().table("promise_tracker").insert(row).execute()
+    saved = result.data[0] if result.data else row
+    saved["display_status"] = _promise_due_status(saved)
+    return {"status": "saved", "promise": saved}
+
+
+@app.patch("/promises/{promise_id}")
+async def update_promise(promise_id: str, data: PromiseUpdateRequest, current_user=Depends(get_current_user)):
+    allowed = {"pending", "completed"}
+    changes = {}
+    if data.status:
+        if data.status not in allowed:
+            raise HTTPException(status_code=400, detail="Status must be pending or completed.")
+        changes["status"] = data.status
+    for field in ("commitment", "responsible_person", "due_date", "reminder_at"):
+        value = getattr(data, field)
+        if value:
+            changes[field] = value[:10] if field == "due_date" else value
+    changes["updated_at"] = datetime.utcnow().isoformat() + "Z"
+    admin = get_supabase_admin()
+    result = admin.table("promise_tracker").update(changes).eq("id", promise_id).eq("user_id", current_user.id).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Promise not found.")
+    row = result.data[0]
+    row["display_status"] = _promise_due_status(row)
+    return {"status": "updated", "promise": row}
+
+
+@app.delete("/promises/{promise_id}")
+async def delete_promise(promise_id: str, current_user=Depends(get_current_user)):
+    result = get_supabase_admin().table("promise_tracker").delete().eq("id", promise_id).eq("user_id", current_user.id).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Promise not found.")
+    return {"status": "deleted"}
+
+
+@app.post("/promises/{promise_id}/follow-up-draft")
+async def promise_follow_up_draft(promise_id: str, current_user=Depends(get_current_user)):
+    admin = get_supabase_admin()
+    result = admin.table("promise_tracker").select("*").eq("id", promise_id).eq("user_id", current_user.id).limit(1).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail="Promise not found.")
+    row = result.data[0]
+    if _promise_due_status(row) != "overdue":
+        raise HTTPException(status_code=400, detail="A follow-up draft is available when a commitment is overdue.")
+    try:
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        prompt = "Write a brief, polite, professional follow-up email about this overdue commitment. Do not accuse or invent details. Return ONLY JSON with subject and body.\nCommitment: " + row.get("commitment", "") + "\nResponsible person: " + row.get("responsible_person", "") + "\nDue date: " + str(row.get("due_date", "")) + "\nEvidence: " + row.get("source_excerpt", "")
+        generated = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+        raw = (generated.text or "").strip()
+        if raw.startswith("```"): raw = raw.replace("```json", "", 1).replace("```", "").strip()
+        a, b = raw.find("{"), raw.rfind("}")
+        draft = json.loads(raw[a:b+1])
+        return {"subject": str(draft.get("subject", "Follow-up on pending commitment")), "body": str(draft.get("body", ""))}
+    except Exception as exc:
+        print("Promise follow-up draft failed:", str(exc))
+        raise HTTPException(status_code=502, detail="Could not prepare the follow-up draft.")
+
+
+@app.post("/promises/extract")
+async def extract_promises(data: PromiseExtractRequest, current_user=Depends(get_current_user)):
+    source = data.source_text.strip()
+    if len(source) < 20:
+        raise HTTPException(status_code=400, detail="Paste a longer email or transcript first.")
+    if len(source) > 30000:
+        source = source[:30000]
+    try:
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        prompt = """Identify explicit commitments or promises made in the source text. Do not infer vague intentions. Return ONLY JSON: {"commitments":[{"commitment":"","responsible_person":"","due_date":"YYYY-MM-DD or empty","evidence":"short exact supporting excerpt"}]}. If no clear commitment exists, return an empty list. Do not invent names or dates.
+SOURCE:
+""" + source
+        result = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+        raw = (result.text or "").strip()
+        if raw.startswith("```"): raw = raw.replace("```json", "", 1).replace("```", "").strip()
+        a, b = raw.find("{"), raw.rfind("}")
+        if a < 0 or b < a: raise ValueError("AI did not return valid JSON")
+        commitments = json.loads(raw[a:b+1]).get("commitments", [])
+        clean = []
+        for item in commitments[:30]:
+            if not isinstance(item, dict) or not str(item.get("commitment", "")).strip(): continue
+            due = str(item.get("due_date") or "").strip()
+            if due and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", due): due = ""
+            clean.append({"commitment": str(item.get("commitment", "")).strip(), "responsible_person": str(item.get("responsible_person", "")).strip(), "due_date": due, "evidence": str(item.get("evidence", "")).strip()})
+        return {"commitments": clean, "source_type": data.source_type, "source_reference": data.source_reference}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print("Promise extraction failed:", str(exc))
+        raise HTTPException(status_code=502, detail="Could not extract commitments. You can add one manually.")
+
+
+def _run_promise_reminders():
+    """Mark overdue promises and send due reminders from the existing five-minute cron."""
+    try:
+        admin = get_supabase_admin()
+        now = datetime.utcnow()
+        rows = admin.table("promise_tracker").select("*").eq("status", "pending").limit(500).execute().data or []
+        sent = 0
+        for row in rows:
+            due = row.get("due_date")
+            reminder = row.get("reminder_at")
+            due_dt = None
+            try:
+                if reminder: due_dt = datetime.fromisoformat(reminder.replace("Z", "+00:00")).replace(tzinfo=None)
+                elif due: due_dt = datetime.fromisoformat(due[:10])
+            except Exception: pass
+            if not due_dt or due_dt > now or row.get("reminder_sent_at"): continue
+            body = row.get("commitment", "A promise is due")
+            if due and datetime.fromisoformat(due[:10]).date() < now.date(): body = "OVERDUE: " + body
+            _send_background_push(admin, row["user_id"], "D-Assist Promise Tracker reminder", body, None)
+            admin.table("promise_tracker").update({"reminder_sent_at": now.isoformat() + "Z", "updated_at": now.isoformat() + "Z"}).eq("id", row["id"]).execute()
+            sent += 1
+        print("PROMISE_REMINDERS_RESULT", json.dumps({"reminders_sent": sent}))
+    except Exception as exc:
+        print("Promise reminder job failed:", str(exc))
+
+
+@app.get("/sw.js")
+def root_service_worker():
+    """Serve the PWA worker at origin root so it can control /app and all app routes."""
+    return FileResponse(
+        "static/sw.js",
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"}
+    )
+
+
 @app.get("/app", response_class=HTMLResponse)
 def chat_page():
     return """
@@ -4330,7 +4521,7 @@ def chat_page():
             .app-tabs { display:flex; gap:8px; flex-wrap:wrap; max-width:1050px; margin:18px auto; padding-bottom:72px; }
             .app-tab { width:auto; flex:1 1 150px; margin:0; padding:12px 14px; background:#e2e8f0; color:#183b56; border:1px solid #cbd5e1; font-weight:600; }
             .app-tab.active { background:#183b56; color:white; border-color:#183b56; }
-            .settings-launcher { position:fixed; right:18px; bottom:18px; z-index:9998; width:54px; height:54px; border-radius:50%; padding:0; margin:0; display:flex; align-items:center; justify-content:center; background:#183b56; color:#fff; box-shadow:0 5px 18px rgba(0,0,0,.22); }
+            .settings-launcher { position:fixed !important; right:18px; bottom:18px; z-index:2147483000; width:54px; height:54px; border-radius:50%; padding:0; margin:0; display:flex; align-items:center; justify-content:center; background:#183b56; color:#fff; box-shadow:0 5px 18px rgba(0,0,0,.22); }
             .settings-launcher svg { width:25px; height:25px; }
             body[data-theme="dark"] { background:#101827; color:#e5e7eb; }
             body[data-theme="dark"] .container { background:#1f2937; color:#e5e7eb; border:1px solid #374151; }
@@ -4376,6 +4567,7 @@ def chat_page():
             <button type="button" class="app-tab active" id="tab-data" role="tab" aria-selected="true" onclick="switchAppTab('data')">Data Analysis</button>
             <button type="button" class="app-tab" id="tab-gmail" role="tab" aria-selected="false" onclick="switchAppTab('gmail')">Gmail Assistant</button>
             <button type="button" class="app-tab" id="tab-meetings" role="tab" aria-selected="false" onclick="switchAppTab('meetings')">Meetings &amp; Transcripts</button>
+            <button type="button" class="app-tab" id="tab-promises" role="tab" aria-selected="false" onclick="switchAppTab('promises')">Promise Tracker</button>
         </div>
         <div class="container" id="data-analysis">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
@@ -4520,8 +4712,38 @@ def chat_page():
     <p id="meeting-status"></p>
 
     <div id="meeting-result"></div>
+  <section style="padding:14px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+    <h3>Outstanding promises before your meetings</h3>
+    <div id="promise-premeeting-list">Loading outstanding commitments...</div>
+  </section>
 </div>
 <!-- END MEETING ASSISTANT -->
+
+<div class="container" id="promises-panel" role="tabpanel" style="display:none;max-width:900px;">
+  <h2>Promise Tracker</h2>
+  <p>Track commitments from emails and meeting transcripts. Review extracted items before saving them.</p>
+  <section style="padding:14px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+    <h3>Extract commitments</h3>
+    <label for="promise-source-type">Source</label>
+    <select id="promise-source-type"><option value="email">Email</option><option value="transcript">Meeting transcript</option></select>
+    <input id="promise-source-reference" placeholder="Email subject or meeting name (optional)">
+    <textarea id="promise-source-text" rows="6" style="width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e1;border-radius:8px;" placeholder="Paste email text or meeting transcript here..."></textarea>
+    <button type="button" id="promise-extract-button" onclick="extractPromises()">Find commitments</button>
+    <p id="promise-extract-status" role="status"></p>
+    <div id="promise-review-list"></div>
+  </section>
+  <section style="padding:14px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+    <h3>Add a commitment manually</h3>
+    <input id="promise-manual-text" placeholder="What was promised?">
+    <input id="promise-manual-owner" placeholder="Responsible person">
+    <label for="promise-manual-due">Due date</label><input id="promise-manual-due" type="date">
+    <button type="button" onclick="saveManualPromise()">Save commitment</button>
+  </section>
+  <section style="padding:14px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;"><h3 style="margin:0;">Your commitments</h3><button type="button" style="width:auto;padding:9px 12px;" onclick="loadPromises()">Refresh</button></div>
+    <div id="promise-list" style="margin-top:12px;">Loading commitments...</div>
+  </section>
+</div>
 
 <div class="container" id="settings-panel" role="tabpanel" style="display:none;">
     <div style="display:flex;align-items:center;gap:12px;">
@@ -4580,7 +4802,7 @@ def chat_page():
             document.getElementById("app-content").style.display = "block";
 
             const requestedTab = new URLSearchParams(window.location.search).get("tab");
-            if (["gmail", "meetings", "settings"].includes(requestedTab)) {
+            if (["gmail", "meetings", "promises", "settings"].includes(requestedTab)) {
                 switchAppTab(requestedTab);
             }
 
@@ -4594,12 +4816,14 @@ def chat_page():
                 data: document.getElementById("data-analysis"),
                 gmail: document.getElementById("gmail-assistant"),
                 meetings: document.getElementById("meeting-assistant"),
-                settings: document.getElementById("settings-panel")
+                settings: document.getElementById("settings-panel"),
+                promises: document.getElementById("promises-panel")
             };
             const tabs = {
                 data: document.getElementById("tab-data"),
                 gmail: document.getElementById("tab-gmail"),
-                meetings: document.getElementById("tab-meetings")
+                meetings: document.getElementById("tab-meetings"),
+                promises: document.getElementById("tab-promises")
             };
             Object.keys(sections).forEach(function(key) {
                 sections[key].style.display = key === section ? "block" : "none";
@@ -4609,9 +4833,15 @@ def chat_page():
                 }
             });
             const launcher = document.getElementById("settings-launcher");
-            if (launcher) launcher.style.display = section === "settings" ? "none" : "flex";
+            if (launcher) { launcher.style.display = section === "settings" ? "none" : "flex"; launcher.style.visibility = "visible"; launcher.style.opacity = "1"; }
             if (section === "gmail") {
                 loadMeetingInvitations();
+            }
+            if (section === "promises") {
+                loadPromises();
+            }
+            if (section === "meetings") {
+                loadPreMeetingPromises();
             }
             if (section === "settings") {
                 refreshPushSettingsStatus();
@@ -5685,39 +5915,26 @@ async function getDAShPushRegistration() {
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
         throw new Error("This browser does not support web push notifications.");
     }
-    // Verify the worker file is reachable before asking Chrome to install it.
-    const workerCheck = await fetch("/static/sw.js", { cache: "no-store", credentials: "same-origin" });
-    if (!workerCheck.ok) throw new Error("The notification worker file could not be loaded (HTTP " + workerCheck.status + "). Check that static/sw.js is deployed.");
+    const workerCheck = await fetch("/sw.js", { cache: "no-store", credentials: "same-origin" });
+    if (!workerCheck.ok) throw new Error("The notification worker could not be loaded (HTTP " + workerCheck.status + ").");
     const workerText = await workerCheck.text();
-    if (!workerText || workerText.toLowerCase().includes("<html")) throw new Error("The notification worker URL returned a page instead of JavaScript. Check the /static/sw.js file path.");
+    if (!workerText || workerText.toLowerCase().includes("<html")) throw new Error("The /sw.js address did not return JavaScript.");
 
     let registration;
     try {
-        registration = await navigator.serviceWorker.register("/static/sw.js", { updateViaCache: "none" });
+        registration = await navigator.serviceWorker.register("/sw.js", { scope: "/", updateViaCache: "none" });
+        await registration.update();
     } catch (error) {
-        throw new Error("Chrome could not register /static/sw.js: " + (error.message || error));
+        throw new Error("Chrome could not register the notification worker: " + (error.message || error));
     }
-    try { await registration.update(); } catch (e) { console.warn("Service worker update check skipped:", e); }
-
-    if (registration.active) return registration;
-    const worker = registration.installing || registration.waiting;
-    if (worker) {
-        await new Promise((resolve, reject) => {
-            const timeoutId = window.setTimeout(() => reject(new Error("The notification worker did not activate. Check static/sw.js for a JavaScript error, then reload.")), 15000);
-            const finish = () => {
-                if (worker.state === "activated") { window.clearTimeout(timeoutId); resolve(); }
-                else if (worker.state === "redundant") { window.clearTimeout(timeoutId); reject(new Error("Chrome rejected the notification worker. Check the JavaScript in static/sw.js.")); }
-            };
-            worker.addEventListener("statechange", finish);
-            finish();
-        });
-        if (registration.active) return registration;
+    try {
+        return await Promise.race([
+            navigator.serviceWorker.ready,
+            new Promise((_, reject) => window.setTimeout(() => reject(new Error("The notification worker did not become active. Close and reopen D-Assist, then try once more.")), 20000))
+        ]);
+    } catch (error) {
+        throw error;
     }
-    // `ready` can wait forever when no active worker controls the page, so bound it.
-    return await Promise.race([
-        navigator.serviceWorker.ready,
-        new Promise((_, reject) => window.setTimeout(() => reject(new Error("The notification worker registered but never became active. Reload the app and check static/sw.js.")), 10000))
-    ]);
 }
 
 async function saveDAShPushSubscription(registration) {
@@ -5845,6 +6062,83 @@ async function initializePushNotifications() {
     } else {
         console.warn("Notifications are blocked for this site in browser settings.");
     }
+}
+
+// Promise Tracker: extracted commitments are displayed for review and only saved on confirmation.
+function escapePromiseHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+}
+let promiseReviewItems = [];
+let promiseReviewSource = {source_type:"transcript", source_reference:""};
+async function extractPromises() {
+    const button = document.getElementById("promise-extract-button");
+    const status = document.getElementById("promise-extract-status");
+    const sourceText = document.getElementById("promise-source-text").value.trim();
+    if (!sourceText) { status.textContent = "Paste an email or transcript first."; return; }
+    button.disabled = true; button.textContent = "Extracting..."; status.textContent = "Checking for clear commitments...";
+    try {
+        const response = await fetch("/promises/extract", {method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({source_text:sourceText,source_type:document.getElementById("promise-source-type").value,source_reference:document.getElementById("promise-source-reference").value})});
+        const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Extraction failed.");
+        promiseReviewItems = data.commitments || []; promiseReviewSource = {source_type:data.source_type,source_reference:data.source_reference};
+        renderPromiseReview(); status.textContent = promiseReviewItems.length ? "Review each item below. Nothing has been saved yet." : "No clear commitments were found.";
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; button.textContent = "Find commitments"; }
+}
+function renderPromiseReview() {
+    const host = document.getElementById("promise-review-list");
+    if (!promiseReviewItems.length) { host.innerHTML = ""; return; }
+    host.innerHTML = promiseReviewItems.map((p,i)=>`<div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:10px 0;"><strong>Commitment ${i+1}</strong><input id="promise-review-text-${i}" value="${escapePromiseHtml(p.commitment)}" aria-label="Commitment"><input id="promise-review-owner-${i}" value="${escapePromiseHtml(p.responsible_person)}" placeholder="Responsible person"><input id="promise-review-date-${i}" type="date" value="${/^\d{4}-\d{2}-\d{2}$/.test(p.due_date||"")?p.due_date:""}"><p style="font-size:13px;color:#64748b;">Evidence: ${escapePromiseHtml(p.evidence)}</p><button type="button" onclick="saveExtractedPromise(${i})">Confirm and save</button></div>`).join("");
+}
+async function savePromiseRecord(record) {
+    const response = await fetch("/promises",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(record)});
+    const data = await response.json(); if(!response.ok) throw new Error(data.detail||"Could not save commitment."); return data;
+}
+async function saveExtractedPromise(i) {
+    const p = promiseReviewItems[i];
+    const record = {commitment:document.getElementById(`promise-review-text-${i}`).value,responsible_person:document.getElementById(`promise-review-owner-${i}`).value,due_date:document.getElementById(`promise-review-date-${i}`).value,source_type:promiseReviewSource.source_type,source_reference:promiseReviewSource.source_reference,source_excerpt:p.evidence||""};
+    try { await savePromiseRecord(record); promiseReviewItems.splice(i,1); renderPromiseReview(); document.getElementById("promise-extract-status").textContent="Saved. Review and save any remaining commitments."; loadPromises(); }
+    catch(error) { document.getElementById("promise-extract-status").textContent=error.message; }
+}
+async function saveManualPromise() {
+    try { await savePromiseRecord({commitment:document.getElementById("promise-manual-text").value,responsible_person:document.getElementById("promise-manual-owner").value,due_date:document.getElementById("promise-manual-due").value,source_type:"manual"});
+      document.getElementById("promise-manual-text").value=""; document.getElementById("promise-manual-owner").value=""; document.getElementById("promise-manual-due").value=""; loadPromises();
+    } catch(error) { alert(error.message); }
+}
+async function updatePromiseStatus(id,status) {
+    try { const r=await fetch(`/promises/${encodeURIComponent(id)}`,{method:"PATCH",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({status})}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Update failed"); loadPromises(); }
+    catch(error) { alert(error.message); }
+}
+async function deletePromise(id) {
+    if(!confirm("Delete this commitment?")) return;
+    try { const r=await fetch(`/promises/${encodeURIComponent(id)}`,{method:"DELETE",credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Delete failed"); loadPromises(); }
+    catch(error) { alert(error.message); }
+}
+async function preparePromiseFollowUp(id) {
+    try {
+        const r=await fetch(`/promises/${encodeURIComponent(id)}/follow-up-draft`,{method:"POST",credentials:"same-origin"});
+        const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not prepare email.");
+        const text=`Subject: ${d.subject}\n\n${d.body}`;
+        const w=window.open("","_blank");
+        if(w){w.document.write("<title>Follow-up draft</title><pre style='white-space:pre-wrap;font:16px Arial;padding:20px'>"+escapePromiseHtml(text)+"</pre>");}
+        else { alert(text); }
+    } catch(error) { alert(error.message); }
+}
+async function loadPreMeetingPromises() {
+    const host=document.getElementById("promise-premeeting-list"); if(!host) return;
+    try {
+        const r=await fetch("/promises",{credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not load promises.");
+        const rows=(d.promises||[]).filter(p=>(p.display_status||p.status)!=="completed");
+        host.innerHTML=rows.length?rows.slice(0,8).map(p=>`<p style="padding:8px;border-bottom:1px solid #e2e8f0;margin:0;"><strong>${escapePromiseHtml(p.commitment)}</strong><br><small>${escapePromiseHtml(p.responsible_person||"Unassigned")} · ${escapePromiseHtml(p.due_date||"No due date")} · ${escapePromiseHtml(p.display_status||p.status)}</small></p>`).join(""):"No outstanding promises.";
+    } catch(error) { host.textContent=error.message; }
+}
+async function loadPromises() {
+    const host=document.getElementById("promise-list"); if(!host) return;
+    host.textContent="Loading commitments...";
+    try {
+        const r=await fetch("/promises",{credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not load tracker.");
+        const rows=d.promises||[]; if(!rows.length){host.textContent="No commitments saved yet.";return;}
+        host.innerHTML=rows.map(p=>{const status=p.display_status||p.status;const due=p.due_date?new Date(p.due_date+"T00:00:00").toLocaleDateString():"No due date";return `<article style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:10px 0;"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><strong>${escapePromiseHtml(p.commitment)}</strong><strong>${escapePromiseHtml(status.toUpperCase())}</strong></div><p style="margin:8px 0;color:#64748b;">Responsible: ${escapePromiseHtml(p.responsible_person||"Not assigned")} · Due: ${escapePromiseHtml(due)}</p><p style="font-size:13px;color:#64748b;">Source: ${escapePromiseHtml(p.source_type||"manual")} ${escapePromiseHtml(p.source_reference||"")}</p><button type="button" style="width:auto;padding:8px 10px;" onclick="updatePromiseStatus('${p.id}','${status==='completed'?'pending':'completed'}')">Mark ${status==='completed'?'pending':'completed'}</button> ${status==='overdue'?`<button type="button" style="width:auto;padding:8px 10px;background:#475569;" onclick="preparePromiseFollowUp('${p.id}')">Prepare follow-up email</button>`:""} <button type="button" style="width:auto;padding:8px 10px;background:#b42318;" onclick="deletePromise('${p.id}')">Delete</button></article>`;}).join("");
+    } catch(error) { host.textContent=error.message; }
 }
 
 // Service worker registration now starts only when the user enables notifications.
