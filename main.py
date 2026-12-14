@@ -264,7 +264,7 @@ def google_app_callback(request: Request):
         method="POST"
     )
 
-    try:
+        try:
         with urlopen(token_request, timeout=30) as token_response:
             token_data = json.loads(token_response.read().decode("utf-8"))
 
@@ -294,7 +294,7 @@ def google_app_callback(request: Request):
         )
         return redirect_response
 
-       except Exception as e:
+        except Exception as e:
         print("App Google sign-in error:", str(e))
         if hasattr(e, "read"):
             print("Supabase error response:", e.read().decode("utf-8", errors="replace"))
