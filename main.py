@@ -4173,6 +4173,7 @@ def chat_page():
             <button type="button" class="app-tab active" id="tab-data" role="tab" aria-selected="true" onclick="switchAppTab('data')">Data Analysis</button>
             <button type="button" class="app-tab" id="tab-gmail" role="tab" aria-selected="false" onclick="switchAppTab('gmail')">Gmail Assistant</button>
             <button type="button" class="app-tab" id="tab-meetings" role="tab" aria-selected="false" onclick="switchAppTab('meetings')">Meetings &amp; Transcripts</button>
+            <button type="button" class="app-tab" id="tab-settings" role="tab" aria-selected="false" onclick="switchAppTab('settings')">Settings</button>
         </div>
         <div class="container" id="data-analysis">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
@@ -4320,6 +4321,23 @@ def chat_page():
 </div>
 <!-- END MEETING ASSISTANT -->
 
+<div class="container" id="settings-panel" role="tabpanel" aria-labelledby="tab-settings" style="display:none;">
+    <h2>Settings</h2>
+    <p>Manage your D-Assist account and device preferences.</p>
+    <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+        <h3 style="margin-top:0;">Phone notifications</h3>
+        <p id="settings-push-status" role="status" aria-live="polite">Checking notification status...</p>
+        <button type="button" id="settings-enable-push" onclick="enableDAShPushNotifications(this)">Enable phone notifications</button>
+        <button type="button" id="settings-refresh-push" onclick="refreshPushSettingsStatus()" style="background:#64748b;">Refresh notification status</button>
+    </section>
+    <section style="padding:16px;border:1px solid #d8dee9;border-radius:10px;margin:14px 0;">
+        <h3 style="margin-top:0;">Account</h3>
+        <p>You're signed in to D-Assist. Sign out securely from this device.</p>
+        <button type="button" onclick="logOut()" style="background:#b42318;">Log Out</button>
+    </section>
+    <p style="color:#64748b;font-size:13px;">Google connection management remains in the Gmail Assistant section.</p>
+</div>
+
         </div>
 
 <script src="https://cdn.jsdelivr.net/npm/tus-js-client@4/dist/tus.min.js"></script>
@@ -4343,24 +4361,27 @@ def chat_page():
             document.getElementById("app-content").style.display = "block";
 
             const requestedTab = new URLSearchParams(window.location.search).get("tab");
-            if (requestedTab === "gmail") {
-                switchAppTab("gmail");
+            if (["gmail", "meetings", "settings"].includes(requestedTab)) {
+                switchAppTab(requestedTab);
             }
 
             // Register this signed-in device for meeting-approval push alerts.
             initializePushNotifications();
+            refreshPushSettingsStatus();
         }
 
         function switchAppTab(section) {
             const sections = {
                 data: document.getElementById("data-analysis"),
                 gmail: document.getElementById("gmail-assistant"),
-                meetings: document.getElementById("meeting-assistant")
+                meetings: document.getElementById("meeting-assistant"),
+                settings: document.getElementById("settings-panel")
             };
             const tabs = {
                 data: document.getElementById("tab-data"),
                 gmail: document.getElementById("tab-gmail"),
-                meetings: document.getElementById("tab-meetings")
+                meetings: document.getElementById("tab-meetings"),
+                settings: document.getElementById("tab-settings")
             };
             Object.keys(sections).forEach(function(key) {
                 sections[key].style.display = key === section ? "block" : "none";
@@ -4369,6 +4390,9 @@ def chat_page():
             });
             if (section === "gmail") {
                 loadMeetingInvitations();
+            }
+            if (section === "settings") {
+                refreshPushSettingsStatus();
             }
         }
 
@@ -5393,7 +5417,7 @@ function getPushNotice() {
     button.type = "button";
     button.textContent = "Enable phone notifications";
     button.style.cssText = "background:#155eef;color:#fff;border:0;border-radius:8px;padding:10px 13px;font-weight:600;cursor:pointer;width:100%;";
-    button.addEventListener("click", enableDAShPushNotifications);
+    button.addEventListener("click", () => enableDAShPushNotifications(button));
 
     notice.appendChild(message);
     notice.appendChild(button);
@@ -5450,24 +5474,81 @@ async function saveDAShPushSubscription(registration) {
     return saveData;
 }
 
-async function enableDAShPushNotifications() {
-    const button = document.getElementById("da-enable-push");
-    if (button) { button.disabled = true; button.textContent = "Enabling..."; }
+function refreshPushSettingsStatus(message) {
+    const status = document.getElementById("settings-push-status");
+    const enableButton = document.getElementById("settings-enable-push");
+    if (!status) return;
+    if (message) status.textContent = message;
+    else if (!("Notification" in window)) status.textContent = "This browser does not support web notifications.";
+    else if (Notification.permission === "granted") status.textContent = "Notification permission is allowed. Checking this device's subscription...";
+    else if (Notification.permission === "denied") status.textContent = "Notifications are blocked for this site. Change the permission in Chrome site settings.";
+    else status.textContent = "Notifications have not been enabled on this device.";
+    if (enableButton) {
+        enableButton.textContent = ("Notification" in window && Notification.permission === "granted") ? "Register this device for notifications" : "Enable phone notifications";
+    }
+}
+
+async function enableDAShPushNotifications(buttonOverride) {
+    const button = buttonOverride || document.getElementById("da-enable-push") || document.getElementById("settings-enable-push");
+    const originalText = button ? button.textContent : "Enable phone notifications";
+    const updateStage = (message) => {
+        if (button) button.textContent = message;
+        refreshPushSettingsStatus(message);
+        const notice = document.getElementById("da-push-notice");
+        if (notice) {
+            notice.style.display = "block";
+            document.getElementById("da-push-message").textContent = message;
+        }
+    };
+    if (button) { button.disabled = true; button.textContent = "Starting..."; }
     try {
         if (!("Notification" in window)) throw new Error("This browser does not support notifications.");
-        const permission = await Notification.requestPermission();
+        let permission = Notification.permission;
         if (permission !== "granted") {
-            setPushNotice("Notifications are not enabled. Allow notifications for this site in Chrome settings, then try again.", true);
-            return;
+            updateStage("Requesting permission...");
+            permission = await Notification.requestPermission();
         }
-        const registration = await getDAShPushRegistration();
-        await saveDAShPushSubscription(registration);
-        setPushNotice("Phone notifications are enabled. D-Assist will alert you when a meeting needs your approval.", false);
+        if (permission !== "granted") throw new Error("Notification permission was not granted. Allow notifications for this site in Chrome settings.");
+
+        updateStage("Registering service worker...");
+        const registration = await Promise.race([
+            getDAShPushRegistration(),
+            new Promise((_, reject) => window.setTimeout(() => reject(new Error("Service worker registration timed out. Refresh the page and try again.")), 20000))
+        ]);
+
+        updateStage("Loading notification security key...");
+        const keyResponse = await fetch("/push/public-key", { credentials: "same-origin" });
+        const keyData = await keyResponse.json();
+        if (!keyResponse.ok || !keyData.public_key) throw new Error(keyData.detail || "Could not load the notification security key.");
+
+        updateStage("Creating this phone's subscription...");
+        let subscription = await registration.pushManager.getSubscription();
+        if (!subscription) {
+            subscription = await registration.pushManager.subscribe({
+                userVisibleOnly: true,
+                applicationServerKey: base64UrlToUint8Array(keyData.public_key)
+            });
+        }
+
+        updateStage("Saving subscription to D-Assist...");
+        const saveResponse = await fetch("/push/subscribe", {
+            method: "POST", credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ subscription: subscription.toJSON() })
+        });
+        const saveData = await saveResponse.json();
+        if (!saveResponse.ok) throw new Error(saveData.detail || "D-Assist could not save this phone's notification subscription.");
+
+        const success = "Phone notifications are enabled on this device.";
+        setPushNotice(success + " D-Assist will alert you when a meeting needs your approval.", false);
+        refreshPushSettingsStatus(success);
     } catch (error) {
         console.error("D-Assist push setup failed:", error);
-        setPushNotice("Could not enable notifications: " + error.message, true);
+        const message = "Notification setup stopped: " + error.message;
+        setPushNotice(message, true);
+        refreshPushSettingsStatus(message);
     } finally {
-        if (button) { button.disabled = false; button.textContent = "Try enabling again"; }
+        if (button) { button.disabled = false; button.textContent = originalText; }
     }
 }
 
