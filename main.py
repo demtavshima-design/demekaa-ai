@@ -4913,7 +4913,7 @@ def chat_page():
                 panel.appendChild(sourceTitle);
                 const source = document.createElement("p");
                 source.style.whiteSpace = "pre-wrap";
-                source.textContent = "Subject: " + (email.subject || "Unavailable") + "\nFrom: " + (email.from || "Unavailable") + "\nDate: " + (email.date || "Unavailable");
+                source.textContent = "Subject: " + (email.subject || "Unavailable") + "\\nFrom: " + (email.from || "Unavailable") + "\\nDate: " + (email.date || "Unavailable");
                 panel.appendChild(source);
                 const emailBody = document.createElement("details");
                 const emailSummary = document.createElement("summary");
