@@ -4,6 +4,7 @@ import json
 import uuid
 import tempfile
 import gzip
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.request import urlopen
@@ -38,6 +39,98 @@ def to_nigeria_time(value: datetime) -> datetime:
     if value.tzinfo is None:
         raise ValueError("A timezone-aware datetime is required for conversion.")
     return value.astimezone(NIGERIA_TIMEZONE)
+
+
+MEETING_TZ_ALIASES = {
+    "EST": "America/New_York", "EDT": "America/New_York",
+    "PST": "America/Los_Angeles", "PDT": "America/Los_Angeles",
+    "MST": "America/Denver", "MDT": "America/Denver",
+    "CST": "America/Chicago", "CDT": "America/Chicago",
+    "GMT": "Europe/London", "BST": "Europe/London",
+    "WET": "Europe/Lisbon", "WEST": "Europe/Lisbon",
+    "CET": "Europe/Paris", "CEST": "Europe/Paris",
+    "EET": "Europe/Athens", "EEST": "Europe/Athens",
+    "WAT": "Africa/Lagos", "CAT": "Africa/Harare", "SAST": "Africa/Johannesburg",
+    "GST": "Asia/Dubai", "JST": "Asia/Tokyo", "KST": "Asia/Seoul",
+    "HKT": "Asia/Hong_Kong", "SGT": "Asia/Singapore",
+    "AEST": "Australia/Sydney", "AEDT": "Australia/Sydney",
+    "NZST": "Pacific/Auckland", "NZDT": "Pacific/Auckland",
+    "IST": "Asia/Kolkata",
+}
+
+
+def resolve_meeting_timezone(value, source_text=""):
+    """Resolve an IANA zone or common email timezone abbreviation.
+
+    If the invitation omits a timezone entirely, use the user's Nigeria timezone
+    and explicitly mark that assumption in the extracted meeting details.
+    """
+    raw = str(value or "").strip()
+    if raw and raw.lower() not in {"not specified", "none", "null", "unknown", "n/a"}:
+        try:
+            return ZoneInfo(raw), raw, False
+        except Exception:
+            alias = MEETING_TZ_ALIASES.get(raw.upper())
+            if alias:
+                return ZoneInfo(alias), alias, False
+    text_value = str(source_text or "")
+    # Use only distinctive/common abbreviations; IST is intentionally handled
+    # by the model's IANA output where possible because it is globally ambiguous.
+    for alias in sorted((k for k in MEETING_TZ_ALIASES if k != "IST"), key=len, reverse=True):
+        if re.search(r"(?<![A-Za-z])" + re.escape(alias) + r"(?![A-Za-z])", text_value, re.I):
+            zone_name = MEETING_TZ_ALIASES[alias]
+            return ZoneInfo(zone_name), zone_name, False
+    return NIGERIA_TIMEZONE, "Africa/Lagos", True
+
+
+def enrich_meeting_times(meeting, source_text=""):
+    """Add estimated duration and original/WAT display fields to a meeting."""
+    item = dict(meeting or {})
+    zone, zone_name, timezone_assumed = resolve_meeting_timezone(item.get("timezone"), source_text)
+    item["timezone"] = zone_name
+    item["timezone_assumed"] = bool(item.get("timezone_assumed", timezone_assumed))
+    item["end_time_estimated"] = bool(item.get("end_time_estimated", False))
+    item["duration_minutes"] = int(item.get("duration_minutes") or 60)
+    date_value = str(item.get("date") or "").strip()
+    start_value = str(item.get("start_time") or "").strip()
+    if date_value in ("", "Not specified") or start_value in ("", "Not specified"):
+        item["original_time_display"] = "Date or start time needs review"
+        item["nigeria_time_display"] = "Cannot convert until date and start time are known"
+        return item
+    try:
+        day = datetime.strptime(date_value, "%Y-%m-%d").date()
+        start_clock = datetime.strptime(start_value, "%H:%M").time()
+        start_dt = datetime.combine(day, start_clock, tzinfo=zone)
+        end_value = str(item.get("end_time") or "").strip()
+        if end_value in ("", "Not specified", "None", "null"):
+            end_dt = start_dt + timedelta(minutes=60)
+            item["end_time"] = end_dt.strftime("%H:%M")
+            item["end_date"] = end_dt.strftime("%Y-%m-%d")
+            item["end_time_estimated"] = True
+        else:
+            end_clock = datetime.strptime(end_value, "%H:%M").time()
+            end_dt = datetime.combine(day, end_clock, tzinfo=zone)
+            if end_dt <= start_dt:
+                end_dt += timedelta(days=1)
+                item["end_date"] = end_dt.strftime("%Y-%m-%d")
+        start_wat = to_nigeria_time(start_dt)
+        end_wat = to_nigeria_time(end_dt)
+        item["original_time_display"] = (
+            f"{start_dt.strftime('%Y-%m-%d %I:%M %p')} – {end_dt.strftime('%I:%M %p')} "
+            f"({zone_name})" + (" — end estimated" if item["end_time_estimated"] else "")
+        )
+        item["nigeria_time_display"] = (
+            f"{start_wat.strftime('%Y-%m-%d %I:%M %p')} – {end_wat.strftime('%I:%M %p')} WAT"
+            + (" — end estimated" if item["end_time_estimated"] else "")
+        )
+        item["nigeria_start_time"] = start_wat.strftime("%H:%M")
+        item["nigeria_end_time"] = end_wat.strftime("%H:%M")
+        item["nigeria_date"] = start_wat.strftime("%Y-%m-%d")
+    except Exception as exc:
+        item["time_conversion_error"] = str(exc)
+        item["original_time_display"] = "Meeting time needs review"
+        item["nigeria_time_display"] = "Could not convert meeting time"
+    return item
 
 app = FastAPI(
     title="Demekaa AI Data Analyst",
@@ -1419,9 +1512,9 @@ async def gmail_meeting_invitations(
     )
 
     query = (
-        "in:anywhere "
-        "{invitation invite meeting \"Google Meet\" "
-        "\"Microsoft Teams\" \"Zoom\"}"
+        'in:anywhere newer_than:30d '
+        '{invitation invite meeting "Google Meet" "Microsoft Teams" Zoom '
+        'session webinar orientation lecture seminar interview appointment}'
     )
 
     results = service.users().messages().list(
@@ -1550,19 +1643,18 @@ Return ONLY valid JSON using this structure:
 }}
 
 Rules:
-- Extract every distinct scheduled meeting or session.
-- Use the actual meeting date, not the email sending date.
-- Do not mistake general event announcements or past events for upcoming meetings.
-- Preserve the date and time stated in the email.
-- Return date as YYYY-MM-DD only when the actual date is unambiguous; otherwise use "Not specified".
-- Return start_time and end_time as 24-hour HH:MM only when unambiguous.
-- Return timezone as an IANA timezone name only when reliably identified; otherwise use "Not specified".
-- Do not convert time zones.
-- If the end time is missing, use null.
-- If there is no meeting link, use null.
-- Do not invent dates, times, titles or links.
-- If no scheduled meeting is found, return an empty meetings list.
-- If one programme spans multiple days, preserve the dates as stated.
+- Extract EVERY distinct actual scheduled meeting, class, lecture, webinar, orientation, interview, appointment, session or event in the email. Do not stop after the first one.
+- Do not require the email to be titled "invitation". Read the complete body, including quoted schedule text where relevant.
+- Use the actual meeting date, not the email sending date. Resolve words such as today, tomorrow and next Tuesday using EMAIL DATE as the reference; if the email date is unavailable, mark the date "Not specified".
+- Preserve the time exactly as stated in the invitation and return it as 24-hour HH:MM.
+- Return timezone as an IANA timezone name (for example America/New_York, Europe/London, Asia/Dubai, Asia/Kolkata, Asia/Tokyo, Africa/Lagos). Convert common labels such as EST/EDT, GMT/BST, PST/PDT, GST and JST to the appropriate regional IANA zone, applying the correct daylight-saving rules for the meeting date.
+- If no timezone is stated, return "Not specified"; the application will explicitly mark its Nigeria-time fallback as an assumption.
+- If an end time is missing, return null. The application will assign a 60-minute estimated duration and clearly label it as estimated.
+- If no meeting link is present, return null. A missing link must NOT cause the meeting to be discarded.
+- If a meeting has a date and start time but lacks an end time or link, still extract it.
+- Do not invent a date or start time. If either is genuinely absent, still return the meeting with "Not specified" so it can be reviewed instead of silently omitted.
+- Exclude only clearly past events and general announcements with no scheduled meeting.
+- If one programme spans multiple days or has multiple sessions, return each distinct scheduled session separately.
 """
 
         result = client.models.generate_content(
@@ -1599,7 +1691,9 @@ Rules:
             response_text[start:end + 1]
         )
 
-        meetings = extracted.get("meetings", [])
+        meetings = [enrich_meeting_times(item, email_body + "\n" + email_subject) for item in (extracted.get("meetings", []) or [])]
+        for meeting_index, meeting in enumerate(meetings):
+            meeting["meeting_index"] = meeting_index
         if meetings:
             first_meeting = meetings[0] or {}
             meeting_title = first_meeting.get("title") or email_subject or "New meeting invitation"
@@ -1683,7 +1777,10 @@ def _send_background_push(admin, user_id, title, body, token):
 
 def _extract_meetings_with_ai(subject, email_date, email_body):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f"""You are Demekaa AI Meeting Assistant. Extract actual scheduled meetings or sessions from this email.\nEMAIL SUBJECT: {subject}\nEMAIL DATE: {email_date}\nEMAIL BODY: {email_body}\nReturn ONLY valid JSON: {{"meetings":[{{"title":"","date":"","start_time":"","end_time":null,"timezone":"","meeting_link":null,"platform":null}}]}}\nRules: Extract each distinct scheduled meeting. Use the meeting date, not email date. Exclude past events and general announcements. Date must be YYYY-MM-DD only if unambiguous, otherwise "Not specified". Times must be 24-hour HH:MM only if unambiguous. Use an IANA timezone only when reliable, otherwise "Not specified". Do not convert time zones or invent details. Missing end time/link must be null. Return an empty list if no actual scheduled meeting is found."""
+    prompt = f"""You are Demekaa AI Meeting Assistant. Extract EVERY distinct actual scheduled meeting, class, lecture, webinar, orientation, interview, appointment or session from this email. Do not require an invitation keyword. Read the full email and return every separate session. Resolve relative dates using the email date as reference. Preserve original meeting times as 24-hour HH:MM. Return timezone as an IANA zone when stated or reliably inferable (EST/EDT=America/New_York, GMT/BST=Europe/London, PST/PDT=America/Los_Angeles, GST=Asia/Dubai, JST=Asia/Tokyo, WAT=Africa/Lagos); if absent use 'Not specified'. Missing end time must be null; the application will estimate 60 minutes and label it. Missing meeting link must be null and must not discard the event. If date or start time is absent, still return the meeting with 'Not specified' for review. Exclude only past events and announcements with no actual scheduled session. Return ONLY JSON: {{"meetings":[{{"title":"","date":"YYYY-MM-DD or Not specified","start_time":"HH:MM or Not specified","end_time":null,"timezone":"IANA zone or Not specified","meeting_link":null,"platform":null}}]}}
+EMAIL SUBJECT: {subject}
+EMAIL DATE: {email_date}
+EMAIL BODY: {email_body}"""
     result = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
     raw = (result.text or "").strip()
     if raw.startswith("```"):
@@ -1691,7 +1788,11 @@ def _extract_meetings_with_ai(subject, email_date, email_body):
     a, b = raw.find("{"), raw.rfind("}")
     if a < 0 or b < a:
         raise ValueError("AI did not return valid JSON")
-    return json.loads(raw[a:b+1]).get("meetings", [])
+    meetings = json.loads(raw[a:b+1]).get("meetings", [])
+    enriched = [enrich_meeting_times(item, email_body + "\n" + subject) for item in meetings]
+    for meeting_index, meeting in enumerate(enriched):
+        meeting["meeting_index"] = meeting_index
+    return enriched
 
 
 def _run_gmail_monitor_job():
@@ -1708,7 +1809,7 @@ def _run_gmail_monitor_job():
                 continue
             gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
             # Keep each run deliberately small so it does not overload the free Render instance.
-            listed = gmail.users().messages().list(userId="me", q='newer_than:2d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom}', maxResults=5).execute()
+            listed = gmail.users().messages().list(userId="me", q='newer_than:30d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom session webinar orientation lecture seminar interview appointment}', maxResults=50).execute()
             for item in listed.get("messages", []):
                 msg_id = item["id"]
                 processed += 1
@@ -1844,15 +1945,21 @@ async def meeting_approval_action(data: MeetingApprovalAction):
         date_value = str(meeting.get("date") or "")
         start_value = str(meeting.get("start_time") or "")
         end_value = str(meeting.get("end_time") or "")
-        tz_value = str(meeting.get("timezone") or "")
-        if date_value == "Not specified" or start_value == "Not specified" or end_value in ("", "None", "Not specified") or tz_value in ("", "Not specified"):
-            return {"status": "needs_review", "message": "The email did not contain a complete date, start time, end time and timezone. Open D-Assist to review the details; nothing was added."}
-        tz = ZoneInfo(tz_value)
+        tz, tz_value, timezone_assumed = resolve_meeting_timezone(meeting.get("timezone"))
+        if date_value in ("", "Not specified") or start_value in ("", "Not specified"):
+            return {"status": "needs_review", "message": "The email does not provide a usable meeting date or start time. D-Assist extracted the available details, but these must be confirmed before adding it to Calendar."}
         day = datetime.strptime(date_value, "%Y-%m-%d").date()
         start = datetime.combine(day, datetime.strptime(start_value, "%H:%M").time(), tzinfo=tz)
-        end = datetime.combine(day, datetime.strptime(end_value, "%H:%M").time(), tzinfo=tz)
-        if end <= start:
-            raise ValueError("End time must be after start time")
+        if end_value in ("", "None", "Not specified", "null"):
+            end = start + timedelta(minutes=60)
+            meeting["end_time"] = end.strftime("%H:%M")
+            meeting["end_time_estimated"] = True
+            meeting["duration_minutes"] = 60
+        else:
+            end_day = datetime.strptime(meeting.get("end_date"), "%Y-%m-%d").date() if meeting.get("end_date") else day
+            end = datetime.combine(end_day, datetime.strptime(end_value, "%H:%M").time(), tzinfo=tz)
+            if end <= start:
+                end += timedelta(days=1)
     except Exception:
         return {"status": "needs_review", "message": "Meeting details need review before adding to Calendar. Nothing was added."}
 
@@ -1862,7 +1969,8 @@ async def meeting_approval_action(data: MeetingApprovalAction):
     try:
         calendar = build("calendar", "v3", credentials=cal_creds, cache_discovery=False)
         source_id = approval["source_message_id"]
-        duplicates = calendar.events().list(calendarId="primary", privateExtendedProperty=f"d_assist_message_id={source_id}", maxResults=10).execute().get("items", [])
+        meeting_key = f"{source_id}:{approval.get('meeting_index', 0)}"
+        duplicates = calendar.events().list(calendarId="primary", privateExtendedProperty=f"d_assist_meeting_key={meeting_key}", maxResults=10).execute().get("items", [])
         if duplicates:
             admin.table("meeting_approvals").update({"status": "approved", "processed_at": datetime.utcnow().isoformat() + "Z", "calendar_event_id": duplicates[0].get("id")}).eq("id", approval["id"]).execute()
             return {"status": "already_added", "message": "This email's meeting is already in Google Calendar."}
@@ -1880,14 +1988,15 @@ async def meeting_approval_action(data: MeetingApprovalAction):
             return {"status": "needs_review", "message": "There is a possible Calendar conflict: " + ", ".join(conflicts[:3]) + ". Open D-Assist to review; nothing was added."}
         start_wat = to_nigeria_time(start)
         end_wat = to_nigeria_time(end)
-        event = {"summary": title, "start": {"dateTime": start_wat.isoformat(), "timeZone": "Africa/Lagos"}, "end": {"dateTime": end_wat.isoformat(), "timeZone": "Africa/Lagos"}, "extendedProperties": {"private": {"d_assist_message_id": source_id}}}
+        event = {"summary": title, "start": {"dateTime": start_wat.isoformat(), "timeZone": "Africa/Lagos"}, "end": {"dateTime": end_wat.isoformat(), "timeZone": "Africa/Lagos"}, "extendedProperties": {"private": {"d_assist_message_id": source_id, "d_assist_meeting_key": meeting_key}}}
         link = meeting.get("meeting_link")
         if link:
             event["description"] = "Meeting link: " + str(link)
             event["location"] = str(link)
         created_event = calendar.events().insert(calendarId="primary", body=event).execute()
         admin.table("meeting_approvals").update({"status": "approved", "processed_at": datetime.utcnow().isoformat() + "Z", "calendar_event_id": created_event.get("id")}).eq("id", approval["id"]).eq("status", "pending").execute()
-        return {"status": "approved", "message": "Approved. The meeting has been added to Google Calendar."}
+        estimated_note = " The end time was estimated using a 60-minute duration." if meeting.get("end_time_estimated") else ""
+        return {"status": "approved", "message": "Approved. The meeting has been added to Google Calendar in Nigeria time (WAT)." + estimated_note, "calendar_start": start_wat.isoformat(), "calendar_end": end_wat.isoformat(), "end_time_estimated": bool(meeting.get("end_time_estimated"))}
     except Exception as exc:
         print("Calendar approval failed:", str(exc))
         raise HTTPException(status_code=500, detail="Could not add the meeting to Calendar. Open D-Assist to review.")
@@ -1905,10 +2014,14 @@ class InvitationCalendarRequest(BaseModel):
     title: str
     date: str
     start_time: str
-    end_time: str
-    timezone: str
+    end_time: str | None = None
+    timezone: str = "Africa/Lagos"
+    end_time_estimated: bool = False
+    timezone_assumed: bool = False
+    end_date: str | None = None
     meeting_link: str = ""
     source_message_id: str
+    meeting_index: int = 0
     confirm_conflicts: bool = False
 
 
@@ -1922,12 +2035,20 @@ async def create_calendar_event_from_invitation(
         raise HTTPException(status_code=401, detail="Google Calendar is not connected. Connect it first.")
 
     try:
-        meeting_timezone = ZoneInfo(request.timezone)
+        meeting_timezone, resolved_timezone, timezone_assumed = resolve_meeting_timezone(request.timezone)
+        timezone_assumed = bool(request.timezone_assumed or timezone_assumed)
         meeting_date = datetime.strptime(request.date, "%Y-%m-%d").date()
         start_time = datetime.strptime(request.start_time, "%H:%M").time()
-        end_time = datetime.strptime(request.end_time, "%H:%M").time()
         start_dt = datetime.combine(meeting_date, start_time, tzinfo=meeting_timezone)
-        end_dt = datetime.combine(meeting_date, end_time, tzinfo=meeting_timezone)
+        end_estimated = not bool(str(request.end_time or "").strip()) or request.end_time_estimated
+        if end_estimated:
+            end_dt = start_dt + timedelta(minutes=60)
+        else:
+            end_time = datetime.strptime(request.end_time, "%H:%M").time()
+            end_day = datetime.strptime(request.end_date, "%Y-%m-%d").date() if request.end_date else meeting_date
+            end_dt = datetime.combine(end_day, end_time, tzinfo=meeting_timezone)
+            if end_dt <= start_dt:
+                end_dt += timedelta(days=1)
         if end_dt <= start_dt:
             raise ValueError("Meeting end time must be after start time.")
     except Exception as error:
@@ -1935,11 +2056,18 @@ async def create_calendar_event_from_invitation(
 
     try:
         service = build("calendar", "v3", credentials=credentials, cache_discovery=False)
+        meeting_key = f"{request.source_message_id}:{request.meeting_index}"
         duplicates = service.events().list(
             calendarId="primary",
-            privateExtendedProperty=f"d_assist_message_id={request.source_message_id}",
+            privateExtendedProperty=f"d_assist_meeting_key={meeting_key}",
             maxResults=10
         ).execute().get("items", [])
+        if not duplicates and request.meeting_index == 0:
+            duplicates = service.events().list(
+                calendarId="primary",
+                privateExtendedProperty=f"d_assist_message_id={request.source_message_id}",
+                maxResults=10
+            ).execute().get("items", [])
         if duplicates:
             return {"status": "already_added", "message": "This invitation has already been added to Google Calendar.", "event_link": duplicates[0].get("htmlLink", "")}
 
@@ -1974,7 +2102,7 @@ async def create_calendar_event_from_invitation(
             "summary": request.title,
             "start": {"dateTime": start_wat.isoformat(), "timeZone": "Africa/Lagos"},
             "end": {"dateTime": end_wat.isoformat(), "timeZone": "Africa/Lagos"},
-            "extendedProperties": {"private": {"d_assist_message_id": request.source_message_id}}
+            "extendedProperties": {"private": {"d_assist_message_id": request.source_message_id, "d_assist_meeting_key": meeting_key}}
         }
         if request.meeting_link:
             event_body["description"] = "Meeting link: " + request.meeting_link
@@ -1986,7 +2114,11 @@ async def create_calendar_event_from_invitation(
             "event_link": created.get("htmlLink", ""),
             "calendar_timezone": "Africa/Lagos",
             "calendar_start": start_wat.isoformat(),
-            "calendar_end": end_wat.isoformat()
+            "calendar_end": end_wat.isoformat(),
+            "end_time_estimated": end_estimated,
+            "estimated_duration_minutes": 60 if end_estimated else None,
+            "source_timezone": resolved_timezone,
+            "timezone_assumed": timezone_assumed
         }
     except Exception as error:
         raise HTTPException(status_code=500, detail="Could not add the meeting to Google Calendar: " + str(error))
@@ -4958,11 +5090,15 @@ def chat_page():
                 const formTitle = document.createElement("h4");
                 formTitle.textContent = "Meeting details — check or correct before approval";
                 panel.appendChild(formTitle);
+                const timeSummary = document.createElement("p");
+                timeSummary.style.cssText = "white-space:pre-wrap;padding:10px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;";
+                timeSummary.textContent = "Original time: " + (meeting.original_time_display || "Needs review") + "\\nNigeria time: " + (meeting.nigeria_time_display || "Needs review") + (meeting.timezone_assumed ? "\\nTimezone was not stated; Africa/Lagos is assumed." : "") + (meeting.end_time_estimated ? "\\nThe 60-minute end time is estimated, not stated in the email." : "");
+                panel.appendChild(timeSummary);
                 const fields = [
                     ["title", "Meeting title", "text"],
                     ["date", "Date", "date"],
                     ["start_time", "Start time", "time"],
-                    ["end_time", "End time", "time"],
+                    ["end_time", meeting.end_time_estimated ? "End time (estimated — 60 minutes)" : "End time", "time"],
                     ["timezone", "Timezone (IANA name)", "text"],
                     ["meeting_link", "Meeting link", "url"]
                 ];
@@ -4995,8 +5131,8 @@ def chat_page():
                     approve.addEventListener("click", async () => {
                         const meetingData = {};
                         fields.forEach(([key]) => meetingData[key] = controls[key].value.trim());
-                        if (!meetingData.title || !meetingData.date || !meetingData.start_time || !meetingData.end_time || !meetingData.timezone) {
-                            result.textContent = "Please complete the title, date, start time, end time and timezone. D-Assist will not guess missing details.";
+                        if (!meetingData.title || !meetingData.date || !meetingData.start_time) {
+                            result.textContent = "Please confirm the meeting title, date and start time. If the end time is blank, D-Assist will estimate 60 minutes and label it.";
                             return;
                         }
                         approve.disabled = true; decline.disabled = true;
@@ -5911,7 +6047,7 @@ async function loadMeetingInvitations() {
     container.textContent = "Searching Gmail for meeting invitations...";
 
     try {
-        const response = await fetch("/gmail/meeting-invitations?max_results=20");
+        const response = await fetch("/gmail/meeting-invitations?max_results=50");
         const data = await response.json();
 
         if (!response.ok) {
@@ -5987,17 +6123,17 @@ async function extractGmailMeeting(messageId, card) {
 
         resultBox.innerHTML = "";
 
-        data.meetings.forEach(meeting => {
+        data.meetings.forEach((meeting, meetingIndex) => {
             const meetingCard = document.createElement("div");
             meetingCard.style.cssText = "border-top:1px solid #94a3b8; padding:10px 0; color:inherit;";
 
             const details = document.createElement("p");
             details.textContent =
                 "Title: " + (meeting.title || "Not specified") +
-                "\\nDate: " + (meeting.date || "Not specified") +
-                "\\nStart: " + (meeting.start_time || "Not specified") +
-                "\\nEnd: " + (meeting.end_time || "Not specified") +
-                "\\nTimezone: " + (meeting.timezone || "Not specified") +
+                "\\nOriginal time: " + (meeting.original_time_display || ((meeting.start_time || "Not specified") + " – " + (meeting.end_time || "Not specified") + " " + (meeting.timezone || "Not specified"))) +
+                "\\nNigeria time: " + (meeting.nigeria_time_display || "Needs date/time review") +
+                (meeting.timezone_assumed ? "\\nNote: Timezone not stated; assumed Africa/Lagos." : "") +
+                (meeting.end_time_estimated ? "\\nEnd time: Estimated using a 60-minute duration." : "") +
                 "\\nPlatform: " + (meeting.platform || "Not specified") +
                 "\\nMeeting link: " + (meeting.meeting_link || "Not provided");
             details.style.whiteSpace = "pre-wrap";
@@ -6007,7 +6143,7 @@ async function extractGmailMeeting(messageId, card) {
             addButton.type = "button";
             addButton.textContent = "Check and Add to Google Calendar";
             addButton.style.marginTop = "8px";
-            addButton.onclick = () => addInvitationToCalendar(meeting, messageId, addButton);
+            addButton.onclick = () => addInvitationToCalendar(meeting, messageId, addButton, meetingIndex);
 
             const calendarResult = document.createElement("p");
             calendarResult.style.whiteSpace = "pre-wrap";
@@ -6024,21 +6160,24 @@ async function extractGmailMeeting(messageId, card) {
     }
 }
 
-async function addInvitationToCalendar(meeting, messageId, button) {
+async function addInvitationToCalendar(meeting, messageId, button, meetingIndex = 0) {
     const resultBox = button.parentElement.querySelector("p:last-child");
     const payload = {
         title: meeting.title || "Meeting",
         date: meeting.date || "",
         start_time: meeting.start_time || "",
         end_time: meeting.end_time || "",
-        timezone: meeting.timezone || "",
+        end_time_estimated: !!meeting.end_time_estimated,
+        timezone_assumed: !!meeting.timezone_assumed,
+        end_date: meeting.end_date || "",
+        timezone: meeting.timezone || "Africa/Lagos",
         meeting_link: meeting.meeting_link || "",
         source_message_id: messageId,
+        meeting_index: Number.isInteger(meeting.meeting_index) ? meeting.meeting_index : meetingIndex,
         confirm_conflicts: false
     };
-    if (!payload.date || !payload.start_time || !payload.end_time || !payload.timezone ||
-        payload.date === "Not specified" || payload.timezone === "Not specified") {
-        resultBox.textContent = "This invitation needs a clear date, start time, end time and timezone. D-Assist will not guess missing details.";
+    if (!payload.date || !payload.start_time || payload.date === "Not specified" || payload.start_time === "Not specified") {
+        resultBox.textContent = "The meeting date or start time is missing from the email. D-Assist has extracted the available details, but these two details must be confirmed before Calendar can schedule it.";
         return;
     }
     button.disabled = true;
@@ -6076,6 +6215,8 @@ async function addInvitationToCalendar(meeting, messageId, button) {
         if (data.calendar_start && data.calendar_end) {
             resultBox.textContent += "\\nNigeria time: " + data.calendar_start.slice(11, 16) + " – " + data.calendar_end.slice(11, 16) + " (WAT).";
         }
+        if (data.end_time_estimated) resultBox.textContent += "\\nEnd time estimated using a 60-minute duration.";
+        if (data.timezone_assumed) resultBox.textContent += "\\nTimezone not stated in email; Africa/Lagos was assumed.";
         if (data.event_link) {
             const link = document.createElement("a"); link.href = data.event_link; link.target = "_blank";
             link.rel = "noopener noreferrer"; link.textContent = " View calendar event"; resultBox.appendChild(link);
