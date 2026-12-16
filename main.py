@@ -6074,7 +6074,7 @@ async function addInvitationToCalendar(meeting, messageId, button) {
         if (!response.ok) throw new Error(data.detail || "Could not add the meeting.");
         resultBox.textContent = data.message || "Meeting added to Google Calendar.";
         if (data.calendar_start && data.calendar_end) {
-            resultBox.textContent += "\nNigeria time: " + data.calendar_start.slice(11, 16) + " – " + data.calendar_end.slice(11, 16) + " (WAT).";
+            resultBox.textContent += "\\nNigeria time: " + data.calendar_start.slice(11, 16) + " – " + data.calendar_end.slice(11, 16) + " (WAT).";
         }
         if (data.event_link) {
             const link = document.createElement("a"); link.href = data.event_link; link.target = "_blank";
