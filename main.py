@@ -6,6 +6,7 @@ import tempfile
 import gzip
 import re
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from urllib.request import urlopen
 from urllib.request import Request as URLRequest
@@ -693,23 +694,18 @@ def get_gmail_credentials(user_id):
     
 def save_calendar_credentials(credentials, user_id):
     credentials_data = json.loads(credentials.to_json())
-
-    supabase = get_supabase()
-
-    supabase.table("calendar_oauth_tokens").upsert(
-        {
-            "user_id": user_id,
-            "credentials": credentials_data
-        },
+    admin = get_supabase_admin()
+    admin.table("calendar_oauth_tokens").upsert(
+        {"user_id": user_id, "credentials": credentials_data},
         on_conflict="user_id"
     ).execute()
 
 
 def get_calendar_credentials(user_id):
-    supabase = get_supabase()
+    admin = get_supabase_admin()
 
     result = (
-        supabase.table("calendar_oauth_tokens")
+        admin.table("calendar_oauth_tokens")
         .select("credentials")
         .eq("user_id", user_id)
         .limit(1)
@@ -730,7 +726,11 @@ def get_calendar_credentials(user_id):
         if not credentials.refresh_token:
             return None
 
-        credentials.refresh(GoogleAuthRequest())
+        try:
+            credentials.refresh(GoogleAuthRequest())
+        except Exception as exc:
+            print(f"Google Calendar token refresh failed for user {user_id}: {exc}")
+            return None
         save_calendar_credentials(credentials, user_id)
 
     return credentials
@@ -1512,7 +1512,7 @@ async def gmail_meeting_invitations(
     )
 
     query = (
-        'in:anywhere newer_than:30d '
+        'in:anywhere newer_than:2d '
         '{invitation invite meeting "Google Meet" "Microsoft Teams" Zoom '
         'session webinar orientation lecture seminar interview appointment}'
     )
@@ -1694,11 +1694,12 @@ Rules:
         meetings = [enrich_meeting_times(item, email_body + "\n" + email_subject) for item in (extracted.get("meetings", []) or [])]
         for meeting_index, meeting in enumerate(meetings):
             meeting["meeting_index"] = meeting_index
-        if meetings:
-            first_meeting = meetings[0] or {}
-            meeting_title = first_meeting.get("title") or email_subject or "New meeting invitation"
-            meeting_date = first_meeting.get("date") or "Date needs review"
-            count_text = f"{len(meetings)} meeting(s) found. "
+        notifiable_meetings = [m for m in meetings if _is_recent_email(email_date) and _is_future_scheduled_meeting(m)]
+        if notifiable_meetings:
+            first_meeting = notifiable_meetings[0] or {}
+            meeting_title = first_meeting.get("title") or email_subject or "Meeting invitation"
+            meeting_date = first_meeting.get("date")
+            count_text = f"{len(notifiable_meetings)} upcoming scheduled meeting(s) found. "
             send_push_to_user(
                 current_user.id,
                 request,
@@ -1746,9 +1747,60 @@ def _admin_google_credentials(table_name, user_id, scopes, admin):
     if creds.expired:
         if not creds.refresh_token:
             return None
-        creds.refresh(GoogleAuthRequest())
+        try:
+            creds.refresh(GoogleAuthRequest())
+        except Exception as exc:
+            if table_name == "calendar_oauth_tokens":
+                print(f"Google Calendar token refresh failed for user {user_id}: {exc}")
+                return None
+            raise
         admin.table(table_name).upsert({"user_id": user_id, "credentials": json.loads(creds.to_json())}, on_conflict="user_id").execute()
     return creds
+
+
+def _is_recent_email(email_date, now=None, max_age=timedelta(days=2)):
+    """Return True only for emails received within the last 48 hours."""
+    if not email_date:
+        return False
+    try:
+        received = parsedate_to_datetime(str(email_date))
+        if received is None:
+            return False
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=NIGERIA_TIMEZONE)
+        current = now or datetime.now(NIGERIA_TIMEZONE)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=NIGERIA_TIMEZONE)
+        received = received.astimezone(NIGERIA_TIMEZONE)
+        current = current.astimezone(NIGERIA_TIMEZONE)
+        age = current - received
+        return timedelta(0) <= age <= max_age
+    except Exception:
+        return False
+
+
+def _is_future_scheduled_meeting(meeting, now=None):
+    """Only allow notifications for a clearly dated, timed event that is still upcoming."""
+    item = meeting or {}
+    date_value = str(item.get("date") or "").strip()
+    start_value = str(item.get("start_time") or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_value):
+        return False
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start_value):
+        return False
+    try:
+        zone, _, _ = resolve_meeting_timezone(item.get("timezone"))
+        event_start = datetime.combine(
+            datetime.strptime(date_value, "%Y-%m-%d").date(),
+            datetime.strptime(start_value, "%H:%M").time(),
+            tzinfo=zone
+        )
+        current = now or datetime.now(NIGERIA_TIMEZONE)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=NIGERIA_TIMEZONE)
+        return event_start.astimezone(NIGERIA_TIMEZONE) > current.astimezone(NIGERIA_TIMEZONE) + timedelta(minutes=2)
+    except Exception:
+        return False
 
 
 def _send_background_push(admin, user_id, title, body, token):
@@ -1777,7 +1829,9 @@ def _send_background_push(admin, user_id, title, body, token):
 
 def _extract_meetings_with_ai(subject, email_date, email_body):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    prompt = f"""You are Demekaa AI Meeting Assistant. Extract EVERY distinct actual scheduled meeting, class, lecture, webinar, orientation, interview, appointment or session from this email. Do not require an invitation keyword. Read the full email and return every separate session. Resolve relative dates using the email date as reference. Preserve original meeting times as 24-hour HH:MM. Return timezone as an IANA zone when stated or reliably inferable (EST/EDT=America/New_York, GMT/BST=Europe/London, PST/PDT=America/Los_Angeles, GST=Asia/Dubai, JST=Asia/Tokyo, WAT=Africa/Lagos); if absent use 'Not specified'. Missing end time must be null; the application will estimate 60 minutes and label it. Missing meeting link must be null and must not discard the event. If date or start time is absent, still return the meeting with 'Not specified' for review. Exclude only past events and announcements with no actual scheduled session. Return ONLY JSON: {{"meetings":[{{"title":"","date":"YYYY-MM-DD or Not specified","start_time":"HH:MM or Not specified","end_time":null,"timezone":"IANA zone or Not specified","meeting_link":null,"platform":null}}]}}
+    prompt = f"""You are Demekaa AI Meeting Assistant. Extract only genuine, explicitly scheduled FUTURE meetings or sessions that this email is actually arranging or announcing. Do not treat an email as a meeting merely because it mentions the words meeting, session, webinar, lecture, interview, appointment, class, or event.
+A valid result MUST have a specific future calendar date AND a specific start time supported by the email. If either is missing, unclear, historical, or only mentioned as a past example, do NOT return that item. Do not invent dates or times. Ignore old quoted email chains, past events, expired invitations, newsletters, generic programme descriptions, event recaps, and announcements that do not provide a future scheduled session.
+Resolve relative dates only when the email's own sent date makes the meaning unambiguous. Return timezone as an IANA zone when stated or reliably inferable (EST/EDT=America/New_York, GMT/BST=Europe/London, PST/PDT=America/Los_Angeles, GST=Asia/Dubai, JST=Asia/Tokyo, WAT=Africa/Lagos); otherwise use 'Not specified'. Missing end time may be null and missing meeting link may be null; neither is required for a valid scheduled meeting. Return ONLY JSON: {{"meetings":[{{"title":"","date":"YYYY-MM-DD","start_time":"HH:MM","end_time":null,"timezone":"IANA zone or Not specified","meeting_link":null,"platform":null}}]}}
 EMAIL SUBJECT: {subject}
 EMAIL DATE: {email_date}
 EMAIL BODY: {email_body}"""
@@ -1809,7 +1863,7 @@ def _run_gmail_monitor_job():
                 continue
             gmail = build("gmail", "v1", credentials=creds, cache_discovery=False)
             # Keep each run deliberately small so it does not overload the free Render instance.
-            listed = gmail.users().messages().list(userId="me", q='newer_than:30d {invite invitation meeting "Google Meet" "Microsoft Teams" Zoom session webinar orientation lecture seminar interview appointment}', maxResults=50).execute()
+            listed = gmail.users().messages().list(userId="me", q='newer_than:2d {invite invitation "Google Meet" "Microsoft Teams" Zoom}', maxResults=50).execute()
             for item in listed.get("messages", []):
                 msg_id = item["id"]
                 processed += 1
@@ -1819,10 +1873,18 @@ def _run_gmail_monitor_job():
                 full = gmail.users().messages().get(userId="me", id=msg_id, format="full").execute()
                 payload = full.get("payload", {})
                 headers = {h.get("name", "").lower(): h.get("value", "") for h in payload.get("headers", [])}
+                # Reject old or unparseable messages even if Gmail search returns them.
+                if not _is_recent_email(headers.get("date", "")):
+                    continue
                 body = "\n".join(extract_gmail_body(payload))
                 if not body.strip():
                     continue
                 meetings = _extract_meetings_with_ai(headers.get("subject", ""), headers.get("date", ""), body)
+                # Never create approvals or push notifications for ordinary, historical,
+                # undated, or untimed emails.
+                meetings = [m for m in meetings if _is_future_scheduled_meeting(m)]
+                if not meetings:
+                    continue
                 for idx, meeting in enumerate(meetings):
                     token = secrets.token_urlsafe(36)
                     digest = hashlib.sha256(token.encode()).hexdigest()
@@ -2534,9 +2596,20 @@ async def calendar_callback(request: Request, state: str = None):
             detail="Google did not return a Calendar authorization code."
         )
 
-    flow.fetch_token(code=code)
+    try:
+        flow.fetch_token(code=code)
+    except Exception as exc:
+        print("Google Calendar OAuth token exchange failed:", str(exc))
+        raise HTTPException(status_code=502, detail="Google Calendar authorisation failed. Please try connecting again.")
 
-    save_calendar_credentials(flow.credentials, user_id)
+    if not flow.credentials.refresh_token:
+        raise HTTPException(status_code=502, detail="Google did not provide a refresh token. Please remove D-Assist access from your Google Account and connect Calendar again.")
+
+    try:
+        save_calendar_credentials(flow.credentials, user_id)
+    except Exception as exc:
+        print("Google Calendar credentials could not be saved:", str(exc))
+        raise HTTPException(status_code=500, detail="Google Calendar connected with Google, but D-Assist could not save the connection. Please try again.")
 
     request.session.pop("calendar_oauth_state", None)
     request.session.pop("calendar_code_verifier", None)
