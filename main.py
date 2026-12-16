@@ -30,6 +30,15 @@ from googleapiclient.discovery import build
 from starlette.middleware.sessions import SessionMiddleware
 from pywebpush import webpush, WebPushException
 
+
+NIGERIA_TIMEZONE = ZoneInfo("Africa/Lagos")
+
+def to_nigeria_time(value: datetime) -> datetime:
+    """Convert an aware meeting datetime to Nigeria time (WAT)."""
+    if value.tzinfo is None:
+        raise ValueError("A timezone-aware datetime is required for conversion.")
+    return value.astimezone(NIGERIA_TIMEZONE)
+
 app = FastAPI(
     title="Demekaa AI Data Analyst",
     description="AI-powered data analysis assistant",
@@ -138,13 +147,15 @@ def save_push_subscription(
     if not endpoint:
         raise HTTPException(status_code=400, detail="A valid push subscription is required.")
     try:
-        client = get_user_push_client(request)
-        client.table("push_subscriptions").delete().eq("user_id", current_user.id).eq("endpoint", endpoint).execute()
-        client.table("push_subscriptions").insert({
+        # The endpoint column is globally unique. A browser may reuse the same
+        # endpoint after an account switch, so replace its owner atomically using
+        # the server-side admin client rather than delete-then-insert under RLS.
+        admin = get_supabase_admin()
+        admin.table("push_subscriptions").upsert({
             "user_id": current_user.id,
             "endpoint": endpoint,
             "subscription": data.subscription
-        }).execute()
+        }, on_conflict="endpoint").execute()
         return {"status": "subscribed", "message": "This device is registered for D-Assist notifications."}
     except HTTPException:
         raise
@@ -176,8 +187,8 @@ def send_push_to_user(user_id: str, request: Request, title: str, body: str, url
     if not public_key or not private_key or not subject:
         return
     try:
-        client = get_user_push_client(request)
-        result = client.table("push_subscriptions").select("endpoint, subscription").eq("user_id", user_id).execute()
+        admin = get_supabase_admin()
+        result = admin.table("push_subscriptions").select("endpoint, subscription").eq("user_id", user_id).execute()
         for row in result.data or []:
             try:
                 webpush(
@@ -1867,7 +1878,9 @@ async def meeting_approval_action(data: MeetingApprovalAction):
                     conflicts.append(ev.get("summary", "Existing event"))
         if conflicts:
             return {"status": "needs_review", "message": "There is a possible Calendar conflict: " + ", ".join(conflicts[:3]) + ". Open D-Assist to review; nothing was added."}
-        event = {"summary": title, "start": {"dateTime": start.isoformat(), "timeZone": tz_value}, "end": {"dateTime": end.isoformat(), "timeZone": tz_value}, "extendedProperties": {"private": {"d_assist_message_id": source_id}}}
+        start_wat = to_nigeria_time(start)
+        end_wat = to_nigeria_time(end)
+        event = {"summary": title, "start": {"dateTime": start_wat.isoformat(), "timeZone": "Africa/Lagos"}, "end": {"dateTime": end_wat.isoformat(), "timeZone": "Africa/Lagos"}, "extendedProperties": {"private": {"d_assist_message_id": source_id}}}
         link = meeting.get("meeting_link")
         if link:
             event["description"] = "Meeting link: " + str(link)
@@ -1954,17 +1967,27 @@ async def create_calendar_event_from_invitation(
         if not request.confirm_conflicts:
             return {"status": "ready_for_confirmation", "message": "No overlapping events were found."}
 
+        # Preserve the exact meeting instant while saving/displaying it in WAT.
+        start_wat = to_nigeria_time(start_dt)
+        end_wat = to_nigeria_time(end_dt)
         event_body = {
             "summary": request.title,
-            "start": {"dateTime": start_dt.isoformat(), "timeZone": request.timezone},
-            "end": {"dateTime": end_dt.isoformat(), "timeZone": request.timezone},
+            "start": {"dateTime": start_wat.isoformat(), "timeZone": "Africa/Lagos"},
+            "end": {"dateTime": end_wat.isoformat(), "timeZone": "Africa/Lagos"},
             "extendedProperties": {"private": {"d_assist_message_id": request.source_message_id}}
         }
         if request.meeting_link:
             event_body["description"] = "Meeting link: " + request.meeting_link
             event_body["location"] = request.meeting_link
         created = service.events().insert(calendarId="primary", body=event_body).execute()
-        return {"status": "created", "message": "Meeting added to Google Calendar successfully.", "event_link": created.get("htmlLink", "")}
+        return {
+            "status": "created",
+            "message": "Meeting added to Google Calendar in Nigerian time (WAT).",
+            "event_link": created.get("htmlLink", ""),
+            "calendar_timezone": "Africa/Lagos",
+            "calendar_start": start_wat.isoformat(),
+            "calendar_end": end_wat.isoformat()
+        }
     except Exception as error:
         raise HTTPException(status_code=500, detail="Could not add the meeting to Google Calendar: " + str(error))
 
@@ -2007,6 +2030,10 @@ async def check_calendar_event(
                 status_code=400,
                 detail="Meeting end time must be after start time."
             )
+
+        # All D-Assist-created calendar events use Nigeria time (WAT).
+        start_dt = to_nigeria_time(start_dt)
+        end_dt = to_nigeria_time(end_dt)
 
     except HTTPException:
         raise
@@ -2555,11 +2582,11 @@ async def create_calendar_event(
             "summary": request.title.strip(),
             "start": {
                 "dateTime": start_dt.isoformat(),
-                "timeZone": request.timezone
+                "timeZone": "Africa/Lagos"
             },
             "end": {
                 "dateTime": end_dt.isoformat(),
-                "timeZone": request.timezone
+                "timeZone": "Africa/Lagos"
             }
         }
 
@@ -2575,7 +2602,8 @@ async def create_calendar_event(
 
         return {
             "status": "created",
-            "message": "Meeting added to Google Calendar.",
+            "message": "Meeting added to Google Calendar in Nigerian time (WAT).",
+            "calendar_timezone": "Africa/Lagos",
             "event_id": created_event.get("id"),
             "title": created_event.get("summary"),
             "start": created_event.get("start", {}).get("dateTime"),
@@ -6045,6 +6073,9 @@ async function addInvitationToCalendar(meeting, messageId, button) {
         data = await response.json();
         if (!response.ok) throw new Error(data.detail || "Could not add the meeting.");
         resultBox.textContent = data.message || "Meeting added to Google Calendar.";
+        if (data.calendar_start && data.calendar_end) {
+            resultBox.textContent += "\nNigeria time: " + data.calendar_start.slice(11, 16) + " – " + data.calendar_end.slice(11, 16) + " (WAT).";
+        }
         if (data.event_link) {
             const link = document.createElement("a"); link.href = data.event_link; link.target = "_blank";
             link.rel = "noopener noreferrer"; link.textContent = " View calendar event"; resultBox.appendChild(link);
