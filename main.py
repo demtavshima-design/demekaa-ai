@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest
 import base64
 import hashlib
@@ -856,10 +857,27 @@ def refresh_read_ai_credentials(credentials, user_id):
 
     except HTTPException:
         raise
-    except Exception:
+    except HTTPError as exc:
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")[:800]
+        except Exception:
+            error_body = "<response body unavailable>"
+        print(f"READ_AI_TOKEN_REFRESH_HTTP_ERROR status={exc.code} body={error_body}")
         raise HTTPException(
             status_code=502,
-            detail="Could not refresh Read AI connection. Please try again."
+            detail="Read AI token refresh failed. Check Render logs for READ_AI_TOKEN_REFRESH_HTTP_ERROR."
+        )
+    except URLError as exc:
+        print(f"READ_AI_TOKEN_REFRESH_URL_ERROR reason={exc.reason}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach Read AI token service. Check Render logs."
+        )
+    except Exception as exc:
+        print(f"READ_AI_TOKEN_REFRESH_ERROR type={type(exc).__name__} message={str(exc)[:500]}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not refresh Read AI connection. Check Render logs."
         )
 
 
@@ -902,12 +920,36 @@ def read_ai_api_request(path, user_id, params=None):
 
     try:
         with urlopen(request, timeout=30) as response:
-            return json.loads(response.read().decode("utf-8"))
+            response_text = response.read().decode("utf-8", errors="replace")
+            return json.loads(response_text)
 
-    except Exception:
+    except HTTPError as exc:
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")[:800]
+        except Exception:
+            error_body = "<response body unavailable>"
+        print(f"READ_AI_API_HTTP_ERROR status={exc.code} path={path} body={error_body}")
         raise HTTPException(
             status_code=502,
-            detail="Could not retrieve meeting information from Read AI. Please try again."
+            detail=f"Read AI rejected the meetings request (HTTP {exc.code}). Check Render logs for details."
+        )
+    except URLError as exc:
+        print(f"READ_AI_API_URL_ERROR path={path} reason={exc.reason}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach the Read AI API. Check Render logs for details."
+        )
+    except json.JSONDecodeError as exc:
+        print(f"READ_AI_API_JSON_ERROR path={path} message={str(exc)[:300]}")
+        raise HTTPException(
+            status_code=502,
+            detail="Read AI returned an invalid response. Check Render logs."
+        )
+    except Exception as exc:
+        print(f"READ_AI_API_ERROR path={path} type={type(exc).__name__} message={str(exc)[:500]}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not retrieve meeting information from Read AI. Check Render logs."
         )
 
 
