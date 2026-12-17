@@ -15,6 +15,7 @@ import base64
 import hashlib
 import secrets
 import time
+import threading
 from urllib.parse import urlencode
 import pandas as pd
 from openpyxl.chart import BarChart, LineChart, PieChart, Reference
@@ -736,13 +737,37 @@ def get_calendar_credentials(user_id):
 
     return credentials
     
+# Read AI refresh coordination is intentionally isolated from other integrations.
+_READ_AI_REFRESH_LOCKS = {}
+_READ_AI_REFRESH_LOCKS_GUARD = threading.Lock()
+
+
+def _read_ai_refresh_lock(user_id):
+    key = str(user_id)
+    with _READ_AI_REFRESH_LOCKS_GUARD:
+        lock = _READ_AI_REFRESH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _READ_AI_REFRESH_LOCKS[key] = lock
+        return lock
+
+
 def save_read_ai_credentials(credentials, user_id):
-    saved_credentials = dict(credentials)
+    saved_credentials = dict(credentials or {})
+    # Some OAuth refresh responses omit refresh_token. Do not erase a still-valid
+    # stored token in that case; keep the rotated token whenever one is returned.
+    if not saved_credentials.get("refresh_token"):
+        try:
+            existing = get_read_ai_credentials(user_id)
+            if existing.get("refresh_token"):
+                saved_credentials["refresh_token"] = existing["refresh_token"]
+        except HTTPException:
+            pass
+
     expires_in = int(saved_credentials.get("expires_in", 600))
     saved_credentials["expires_at"] = time.time() + max(expires_in - 60, 30)
 
     supabase = get_supabase()
-
     supabase.table("read_ai_oauth_tokens").upsert({
         "user_id": user_id,
         "credentials": saved_credentials
@@ -812,73 +837,95 @@ def get_read_ai_credentials(user_id):
 
 
 def refresh_read_ai_credentials(credentials, user_id):
-    client_id = os.getenv("READ_AI_CLIENT_ID")
-    client_secret = os.getenv("READ_AI_CLIENT_SECRET")
-    refresh_token = credentials.get("refresh_token")
+    # Serialize refreshes per user in this application process. After acquiring
+    # the lock, reread Supabase: another request may already have rotated tokens.
+    with _read_ai_refresh_lock(user_id):
+        latest_credentials = get_read_ai_credentials(user_id)
+        latest_expires_at = float(latest_credentials.get("expires_at", 0) or 0)
+        supplied_refresh_token = (credentials or {}).get("refresh_token")
+        latest_refresh_token = latest_credentials.get("refresh_token")
 
-    if not client_id or not client_secret or not refresh_token:
-        raise HTTPException(
-            status_code=401,
-            detail="Read AI needs to be reconnected. Please reconnect Read AI."
-        )
+        if latest_expires_at > time.time() + 15 and latest_credentials.get("access_token"):
+            return latest_credentials
+        if latest_refresh_token and supplied_refresh_token and latest_refresh_token != supplied_refresh_token:
+            # A concurrent request has rotated the refresh token; never reuse the old one.
+            if latest_credentials.get("access_token"):
+                return latest_credentials
 
-    auth_string = f"{client_id}:{client_secret}"
-    encoded_auth = base64.b64encode(
-        auth_string.encode("utf-8")
-    ).decode("utf-8")
+        client_id = os.getenv("READ_AI_CLIENT_ID")
+        client_secret = os.getenv("READ_AI_CLIENT_SECRET")
+        refresh_token = latest_refresh_token or supplied_refresh_token
 
-    data = urlencode({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token
-    }).encode("utf-8")
-
-    request = URLRequest(
-        "https://authn.read.ai/oauth2/token",
-        data=data,
-        headers={
-            "Authorization": f"Basic {encoded_auth}",
-            "Content-Type": "application/x-www-form-urlencoded"
-        },
-        method="POST"
-    )
-
-    try:
-        with urlopen(request, timeout=30) as response:
-            new_credentials = json.loads(response.read().decode("utf-8"))
-
-        if not new_credentials.get("access_token"):
+        if not client_id or not client_secret or not refresh_token:
             raise HTTPException(
-                status_code=502,
-                detail="Read AI did not return a new access token."
+                status_code=401,
+                detail="Read AI needs to be reconnected. Please reconnect Read AI."
             )
 
-        save_read_ai_credentials(new_credentials, user_id)
-        return new_credentials
+        auth_string = f"{client_id}:{client_secret}"
+        encoded_auth = base64.b64encode(
+            auth_string.encode("utf-8")
+        ).decode("utf-8")
 
-    except HTTPException:
-        raise
-    except HTTPError as exc:
+        data = urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token
+        }).encode("utf-8")
+
+        request = URLRequest(
+            "https://authn.read.ai/oauth2/token",
+            data=data,
+            headers={
+                "Authorization": f"Basic {encoded_auth}",
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            method="POST"
+        )
+
         try:
-            error_body = exc.read().decode("utf-8", errors="replace")[:800]
-        except Exception:
-            error_body = "<response body unavailable>"
-        print(f"READ_AI_TOKEN_REFRESH_HTTP_ERROR status={exc.code} body={error_body}")
-        raise HTTPException(
-            status_code=502,
-            detail="Read AI token refresh failed. Check Render logs for READ_AI_TOKEN_REFRESH_HTTP_ERROR."
-        )
-    except URLError as exc:
-        print(f"READ_AI_TOKEN_REFRESH_URL_ERROR reason={exc.reason}")
-        raise HTTPException(
-            status_code=502,
-            detail="Could not reach Read AI token service. Check Render logs."
-        )
-    except Exception as exc:
-        print(f"READ_AI_TOKEN_REFRESH_ERROR type={type(exc).__name__} message={str(exc)[:500]}")
-        raise HTTPException(
-            status_code=502,
-            detail="Could not refresh Read AI connection. Check Render logs."
-        )
+            with urlopen(request, timeout=30) as response:
+                new_credentials = json.loads(response.read().decode("utf-8"))
+
+            if not new_credentials.get("access_token"):
+                raise HTTPException(
+                    status_code=502,
+                    detail="Read AI did not return a new access token."
+                )
+
+            if not new_credentials.get("refresh_token"):
+                new_credentials["refresh_token"] = refresh_token
+            save_read_ai_credentials(new_credentials, user_id)
+            return new_credentials
+
+        except HTTPException:
+            raise
+        except HTTPError as exc:
+            try:
+                error_body = exc.read().decode("utf-8", errors="replace")[:800]
+            except Exception:
+                error_body = "<response body unavailable>"
+            print(f"READ_AI_TOKEN_REFRESH_HTTP_ERROR status={exc.code} body={error_body}")
+            if "invalid_grant" in error_body.lower():
+                raise HTTPException(
+                    status_code=401,
+                    detail="Read AI authorization has expired or been revoked. Please reconnect Read AI."
+                )
+            raise HTTPException(
+                status_code=502,
+                detail="Read AI token refresh failed. Check Render logs for READ_AI_TOKEN_REFRESH_HTTP_ERROR."
+            )
+        except URLError as exc:
+            print(f"READ_AI_TOKEN_REFRESH_URL_ERROR reason={exc.reason}")
+            raise HTTPException(
+                status_code=502,
+                detail="Could not reach Read AI token service. Check Render logs."
+            )
+        except Exception as exc:
+            print(f"READ_AI_TOKEN_REFRESH_ERROR type={type(exc).__name__} message={str(exc)[:500]}")
+            raise HTTPException(
+                status_code=502,
+                detail="Could not refresh Read AI connection. Check Render logs."
+            )
 
 
 def get_read_ai_access_token(user_id):
