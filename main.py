@@ -4898,8 +4898,9 @@ def chat_page():
     <body>
         <div id="startup-screen" style="position:fixed; inset:0; z-index:10000; background:#172554; color:white; display:flex; flex-direction:column; align-items:center; justify-content:center; font-family:Arial,sans-serif;">
             <div style="font-size:34px; font-weight:700; letter-spacing:0.5px;">D-Assist</div>
-            <p style="margin-top:12px; color:#dbeafe;">Preparing your workspace...</p>
-            <div style="width:150px; height:4px; background:#475569; border-radius:8px; overflow:hidden; margin-top:10px;"><div style="width:45%; height:100%; background:#ffffff; border-radius:8px; animation:dassist-loading 1.2s ease-in-out infinite alternate;"></div></div>
+            <p id="startup-message" style="margin-top:12px; color:#dbeafe;">Preparing your workspace...</p>
+            <div id="startup-loader" style="width:150px; height:4px; background:#475569; border-radius:8px; overflow:hidden; margin-top:10px;"><div style="width:45%; height:100%; background:#ffffff; border-radius:8px; animation:dassist-loading 1.2s ease-in-out infinite alternate;"></div></div>
+            <button id="startup-retry" type="button" onclick="retryAuthSession()" style="display:none;margin-top:18px;width:auto;background:#fff;color:#172554;padding:10px 18px;">Retry connection</button>
         </div>
         <style>
             @keyframes dassist-loading { from { transform:translateX(-35%); } to { transform:translateX(145%); } }
@@ -5083,6 +5084,17 @@ def chat_page():
     <button type="button" onclick="loadReadAIMeetings()">
         Load Read AI Meetings
     </button>
+    <details id="read-ai-reconnect-panel" style="margin-top:14px;">
+        <summary style="cursor:pointer;font-weight:600;">Reconnect Read AI</summary>
+        <p style="font-size:13px;">If Read AI authorization has expired, complete the authorization in Read AI and enter the authorization code and verifier here. These details are sent directly to your D-Assist account and are not displayed publicly.</p>
+        <label for="read-ai-setup-password">D-Assist setup password</label>
+        <input id="read-ai-setup-password" type="password" autocomplete="current-password" placeholder="Enter setup password">
+        <label for="read-ai-auth-code">Read AI authorization code</label>
+        <textarea id="read-ai-auth-code" rows="3" placeholder="Paste authorization code"></textarea>
+        <label for="read-ai-code-verifier">Read AI code verifier</label>
+        <textarea id="read-ai-code-verifier" rows="3" placeholder="Paste code verifier"></textarea>
+        <button id="read-ai-connect-button" type="button" onclick="connectReadAI()">Connect Read AI</button>
+    </details>
 
     <div id="read-ai-status" style="margin-top: 12px;"></div>
     <div id="read-ai-meetings-list" style="margin-top: 15px;"></div>
@@ -5461,15 +5473,17 @@ def chat_page():
             }
         });
 
-        // Keep startup from remaining visible forever if the session service is slow.
-        async function fetchAuthWithTimeout(url, options = {}, timeoutMs = 12000) {
+        // Mobile networks can be slower or temporarily drop requests. Retry transient
+        // failures without clearing the user's existing login cookie.
+        async function fetchAuthWithTimeout(url, options = {}, timeoutMs = 25000) {
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
             try {
                 return await fetch(url, {
                     ...options,
                     signal: controller.signal,
-                    credentials: "same-origin"
+                    credentials: "same-origin",
+                    cache: "no-store"
                 });
             } finally {
                 clearTimeout(timeoutId);
@@ -5477,28 +5491,58 @@ def chat_page():
         }
 
         let authCheckStarted = false;
+        async function requestAuthWithRetry(url, options = {}) {
+            let lastError;
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    return await fetchAuthWithTimeout(url, options, 25000);
+                } catch (error) {
+                    lastError = error;
+                    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1200 * (attempt + 1)));
+                }
+            }
+            throw lastError || new Error("Connection failed.");
+        }
+
         async function checkAuthSession() {
             if (authCheckStarted) return;
             authCheckStarted = true;
+            const retryButton = document.getElementById("startup-retry");
+            const startupMessage = document.getElementById("startup-message");
+            if (retryButton) retryButton.style.display = "none";
+            if (startupMessage) startupMessage.textContent = "Preparing your workspace...";
             try {
-                let response = await fetchAuthWithTimeout("/auth/me");
+                let response = await requestAuthWithRetry("/auth/me");
                 if (response.status === 401) {
-                    const refresh = await fetchAuthWithTimeout("/auth/refresh", {
-                        method: "POST"
-                    });
-                    if (refresh.ok) {
-                        response = await fetchAuthWithTimeout("/auth/me");
-                    }
+                    const refresh = await requestAuthWithRetry("/auth/refresh", {method: "POST"});
+                    if (refresh.ok) response = await requestAuthWithRetry("/auth/me");
                 }
                 if (response.ok) {
                     showAuthenticatedApp();
+                } else if (response.status === 401 || response.status === 403) {
+                    showLoginScreen("Your session has expired. Please log in again.");
                 } else {
-                    showLoginScreen();
+                    throw new Error("D-Assist could not verify your session (HTTP " + response.status + ").");
                 }
             } catch (error) {
-                showLoginScreen("Unable to verify your session. Please log in again or check your connection.");
+                authCheckStarted = false;
+                if (startupMessage) startupMessage.textContent = "Connection is taking longer than expected. Your session has been kept; please retry.";
+                const loader = document.getElementById("startup-loader");
+                if (loader) loader.style.display = "none";
+                if (retryButton) retryButton.style.display = "inline-block";
             }
         }
+
+        function retryAuthSession() {
+            const loader = document.getElementById("startup-loader");
+            if (loader) loader.style.display = "block";
+            checkAuthSession();
+        }
+        window.addEventListener("online", () => {
+            if (!document.getElementById("app-content") || document.getElementById("app-content").style.display === "none") {
+                retryAuthSession();
+            }
+        });
 
         async function logOut() {
             try {
@@ -5955,6 +5999,48 @@ async function analyzeMeeting() {
 }
 
 
+async function readAIResponseError(response, fallback) {
+    let data = {};
+    try { data = await response.json(); } catch (_) {}
+    return new Error(data.detail || data.message || fallback + " (HTTP " + response.status + ").");
+}
+
+async function connectReadAI() {
+    const button = document.getElementById("read-ai-connect-button");
+    const status = document.getElementById("read-ai-status");
+    const password = document.getElementById("read-ai-setup-password").value;
+    const code = document.getElementById("read-ai-auth-code").value.trim();
+    const codeVerifier = document.getElementById("read-ai-code-verifier").value.trim();
+    if (!password || !code || !codeVerifier) {
+        status.textContent = "Enter the setup password, authorization code and code verifier.";
+        return;
+    }
+    button.disabled = true;
+    button.textContent = "Connecting...";
+    status.textContent = "Connecting your Read AI account securely...";
+    try {
+        const response = await fetch("/read-ai/connect", {
+            method: "POST", credentials: "same-origin",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({password, code, code_verifier: codeVerifier})
+        });
+        let data = {};
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok) throw new Error(data.detail || "Read AI connection failed (HTTP " + response.status + ").");
+        document.getElementById("read-ai-setup-password").value = "";
+        document.getElementById("read-ai-auth-code").value = "";
+        document.getElementById("read-ai-code-verifier").value = "";
+        document.getElementById("read-ai-reconnect-panel").open = false;
+        status.textContent = data.message || "Read AI connected successfully. Loading meetings...";
+        await loadReadAIMeetings();
+    } catch (error) {
+        status.textContent = "Read AI connection error: " + error.message;
+    } finally {
+        button.disabled = false;
+        button.textContent = "Connect Read AI";
+    }
+}
+
 async function loadReadAIMeetings() {
     const status = document.getElementById("read-ai-status");
     const list = document.getElementById("read-ai-meetings-list");
@@ -5963,10 +6049,11 @@ async function loadReadAIMeetings() {
     list.innerHTML = "";
 
     try {
-        const response = await fetch("/read-ai/meetings?limit=10");
+        const response = await fetch("/read-ai/meetings?limit=10", {credentials:"same-origin", cache:"no-store"});
 
         if (!response.ok) {
-            throw new Error("Could not load Read AI meetings. Please check your connection.");
+            if (response.status === 401) document.getElementById("read-ai-reconnect-panel").open = true;
+            throw await readAIResponseError(response, "Could not load Read AI meetings");
         }
 
         const result = await response.json();
@@ -6029,7 +6116,8 @@ async function importReadAIMeeting(meetingId) {
         );
 
         if (!response.ok) {
-            throw new Error("Could not retrieve meeting details.");
+            if (response.status === 401) document.getElementById("read-ai-reconnect-panel").open = true;
+            throw await readAIResponseError(response, "Could not retrieve meeting details");
         }
 
         const meeting = await response.json();
@@ -6617,8 +6705,7 @@ async function extractPromises() {
     if (!sourceText) { status.textContent = "Paste an email or transcript first."; return; }
     button.disabled = true; button.textContent = "Extracting..."; status.textContent = "Checking for clear commitments...";
     try {
-        const response = await fetch("/promises/extract", {method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({source_text:sourceText,source_type:document.getElementById("promise-source-type").value,source_reference:document.getElementById("promise-source-reference").value})});
-        const data = await response.json(); if (!response.ok) throw new Error(data.detail || "Extraction failed.");
+        const data = await promiseFetchJson("/promises/extract", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({source_text:sourceText,source_type:document.getElementById("promise-source-type").value,source_reference:document.getElementById("promise-source-reference").value})}, "Commitment extraction failed.");
         promiseReviewItems = data.commitments || []; promiseReviewSource = {source_type:data.source_type,source_reference:data.source_reference};
         renderPromiseReview(); status.textContent = promiseReviewItems.length ? "Review each item below. Nothing has been saved yet." : "No clear commitments were found.";
     } catch (error) { status.textContent = error.message; }
@@ -6627,36 +6714,55 @@ async function extractPromises() {
 function renderPromiseReview() {
     const host = document.getElementById("promise-review-list");
     if (!promiseReviewItems.length) { host.innerHTML = ""; return; }
-    host.innerHTML = promiseReviewItems.map((p,i)=>`<div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:10px 0;"><strong>Commitment ${i+1}</strong><input id="promise-review-text-${i}" value="${escapePromiseHtml(p.commitment)}" aria-label="Commitment"><input id="promise-review-owner-${i}" value="${escapePromiseHtml(p.responsible_person)}" placeholder="Responsible person"><input id="promise-review-date-${i}" type="date" value="${/^\d{4}-\d{2}-\d{2}$/.test(p.due_date||"")?p.due_date:""}"><p style="font-size:13px;color:#64748b;">Evidence: ${escapePromiseHtml(p.evidence)}</p><button type="button" onclick="saveExtractedPromise(${i})">Confirm and save</button></div>`).join("");
+    host.innerHTML = promiseReviewItems.map((p,i)=>`<div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:10px 0;"><strong>Commitment ${i+1}</strong><input id="promise-review-text-${i}" value="${escapePromiseHtml(p.commitment)}" aria-label="Commitment"><input id="promise-review-owner-${i}" value="${escapePromiseHtml(p.responsible_person)}" placeholder="Responsible person"><input id="promise-review-date-${i}" type="date" value="${/^\\d{4}-\\d{2}-\\d{2}$/.test(p.due_date||"")?p.due_date:""}"><p style="font-size:13px;color:#64748b;">Evidence: ${escapePromiseHtml(p.evidence)}</p><button type="button" onclick="saveExtractedPromise(${i})">Confirm and save</button></div>`).join("");
+}
+async function promiseFetchJson(url, options = {}, fallback = "The Promise Tracker request failed.") {
+    let response;
+    try {
+        response = await fetch(url, {...options, credentials:"same-origin", cache:"no-store"});
+    } catch (error) {
+        throw new Error("Network connection failed. Check your connection and try again.");
+    }
+    let data = {};
+    try { data = await response.json(); } catch (_) {
+        if (!response.ok) throw new Error(fallback + " (HTTP " + response.status + "). The server returned an unreadable response.");
+    }
+    if (!response.ok) throw new Error(data.detail || fallback + " (HTTP " + response.status + ").");
+    return data;
 }
 async function savePromiseRecord(record) {
-    const response = await fetch("/promises",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(record)});
-    const data = await response.json(); if(!response.ok) throw new Error(data.detail||"Could not save commitment."); return data;
+    return await promiseFetchJson("/promises", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(record)}, "Could not save commitment.");
 }
 async function saveExtractedPromise(i) {
     const p = promiseReviewItems[i];
+    if (!p) return;
+    const button = document.querySelector(`#promise-review-list button[onclick="saveExtractedPromise(${i})"]`);
+    if (button) { button.disabled = true; button.textContent = "Saving..."; }
     const record = {commitment:document.getElementById(`promise-review-text-${i}`).value,responsible_person:document.getElementById(`promise-review-owner-${i}`).value,due_date:document.getElementById(`promise-review-date-${i}`).value,source_type:promiseReviewSource.source_type,source_reference:promiseReviewSource.source_reference,source_excerpt:p.evidence||""};
-    try { await savePromiseRecord(record); promiseReviewItems.splice(i,1); renderPromiseReview(); document.getElementById("promise-extract-status").textContent="Saved. Review and save any remaining commitments."; loadPromises(); }
-    catch(error) { document.getElementById("promise-extract-status").textContent=error.message; }
+    try { await savePromiseRecord(record); promiseReviewItems.splice(i,1); renderPromiseReview(); document.getElementById("promise-extract-status").textContent="Saved. Review and save any remaining commitments."; await loadPromises(); }
+    catch(error) { document.getElementById("promise-extract-status").textContent=error.message; if (button) { button.disabled = false; button.textContent = "Confirm and save"; } }
 }
 async function saveManualPromise() {
-    try { await savePromiseRecord({commitment:document.getElementById("promise-manual-text").value,responsible_person:document.getElementById("promise-manual-owner").value,due_date:document.getElementById("promise-manual-due").value,source_type:"manual"});
-      document.getElementById("promise-manual-text").value=""; document.getElementById("promise-manual-owner").value=""; document.getElementById("promise-manual-due").value=""; loadPromises();
+    const textField = document.getElementById("promise-manual-text");
+    if (!textField.value.trim()) { alert("Enter the commitment before saving."); return; }
+    try {
+      await savePromiseRecord({commitment:textField.value,responsible_person:document.getElementById("promise-manual-owner").value,due_date:document.getElementById("promise-manual-due").value,source_type:"manual"});
+      textField.value=""; document.getElementById("promise-manual-owner").value=""; document.getElementById("promise-manual-due").value="";
+      await loadPromises();
     } catch(error) { alert(error.message); }
 }
 async function updatePromiseStatus(id,status) {
-    try { const r=await fetch(`/promises/${encodeURIComponent(id)}`,{method:"PATCH",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({status})}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Update failed"); loadPromises(); }
+    try { await promiseFetchJson(`/promises/${encodeURIComponent(id)}`,{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({status})},"Could not update commitment."); await loadPromises(); }
     catch(error) { alert(error.message); }
 }
 async function deletePromise(id) {
     if(!confirm("Delete this commitment?")) return;
-    try { const r=await fetch(`/promises/${encodeURIComponent(id)}`,{method:"DELETE",credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Delete failed"); loadPromises(); }
+    try { await promiseFetchJson(`/promises/${encodeURIComponent(id)}`,{method:"DELETE"},"Could not delete commitment."); await loadPromises(); }
     catch(error) { alert(error.message); }
 }
 async function preparePromiseFollowUp(id) {
     try {
-        const r=await fetch(`/promises/${encodeURIComponent(id)}/follow-up-draft`,{method:"POST",credentials:"same-origin"});
-        const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not prepare email.");
+        const d=await promiseFetchJson(`/promises/${encodeURIComponent(id)}/follow-up-draft`,{method:"POST"},"Could not prepare follow-up email.");
         const text=`Subject: ${d.subject}\n\n${d.body}`;
         const w=window.open("","_blank");
         if(w){w.document.write("<title>Follow-up draft</title><pre style='white-space:pre-wrap;font:16px Arial;padding:20px'>"+escapePromiseHtml(text)+"</pre>");}
@@ -6666,7 +6772,7 @@ async function preparePromiseFollowUp(id) {
 async function loadPreMeetingPromises() {
     const host=document.getElementById("promise-premeeting-list"); if(!host) return;
     try {
-        const r=await fetch("/promises",{credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not load promises.");
+        const d=await promiseFetchJson("/promises",{},"Could not load promises.");
         const rows=(d.promises||[]).filter(p=>(p.display_status||p.status)!=="completed");
         host.innerHTML=rows.length?rows.slice(0,8).map(p=>`<p style="padding:8px;border-bottom:1px solid #e2e8f0;margin:0;"><strong>${escapePromiseHtml(p.commitment)}</strong><br><small>${escapePromiseHtml(p.responsible_person||"Unassigned")} · ${escapePromiseHtml(p.due_date||"No due date")} · ${escapePromiseHtml(p.display_status||p.status)}</small></p>`).join(""):"No outstanding promises.";
     } catch(error) { host.textContent=error.message; }
@@ -6675,7 +6781,7 @@ async function loadPromises() {
     const host=document.getElementById("promise-list"); if(!host) return;
     host.textContent="Loading commitments...";
     try {
-        const r=await fetch("/promises",{credentials:"same-origin"}); const d=await r.json(); if(!r.ok) throw new Error(d.detail||"Could not load tracker.");
+        const d=await promiseFetchJson("/promises",{},"Could not load Promise Tracker.");
         const rows=d.promises||[]; if(!rows.length){host.textContent="No commitments saved yet.";return;}
         host.innerHTML=rows.map(p=>{const status=p.display_status||p.status;const due=p.due_date?new Date(p.due_date+"T00:00:00").toLocaleDateString():"No due date";return `<article style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:10px 0;"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><strong>${escapePromiseHtml(p.commitment)}</strong><strong>${escapePromiseHtml(status.toUpperCase())}</strong></div><p style="margin:8px 0;color:#64748b;">Responsible: ${escapePromiseHtml(p.responsible_person||"Not assigned")} · Due: ${escapePromiseHtml(due)}</p><p style="font-size:13px;color:#64748b;">Source: ${escapePromiseHtml(p.source_type||"manual")} ${escapePromiseHtml(p.source_reference||"")}</p><button type="button" style="width:auto;padding:8px 10px;" onclick="updatePromiseStatus('${p.id}','${status==='completed'?'pending':'completed'}')">Mark ${status==='completed'?'pending':'completed'}</button> ${status==='overdue'?`<button type="button" style="width:auto;padding:8px 10px;background:#475569;" onclick="preparePromiseFollowUp('${p.id}')">Prepare follow-up email</button>`:""} <button type="button" style="width:auto;padding:8px 10px;background:#b42318;" onclick="deletePromise('${p.id}')">Delete</button></article>`;}).join("");
     } catch(error) { host.textContent=error.message; }
