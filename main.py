@@ -344,6 +344,30 @@ def google_app_callback(request: Request):
         )
 
     if not auth_code or not code_verifier:
+        # The browser may already have a valid D-Assist session (for example,
+        # when Google redirects back without the PKCE session cookie). In that
+        # case, return the user to the app instead of showing a false login error.
+        # Log only presence flags; never log OAuth codes, tokens, or cookie values.
+        has_session_cookie = bool(request.cookies.get("session"))
+        has_access_cookie = bool(request.cookies.get("da_access_token"))
+        print(
+            "App Google callback incomplete:",
+            f"has_code={bool(auth_code)}",
+            f"has_verifier={bool(code_verifier)}",
+            f"has_session_cookie={has_session_cookie}",
+            f"has_access_cookie={has_access_cookie}"
+        )
+
+        if has_access_cookie:
+            try:
+                get_current_user(request)
+                return RedirectResponse("/app", status_code=303)
+            except Exception as session_error:
+                print(
+                    "Existing D-Assist session was not valid during Google callback:",
+                    type(session_error).__name__
+                )
+
         return HTMLResponse(
             "Google sign-in could not be completed. Please return to the app and try again.",
             status_code=400
