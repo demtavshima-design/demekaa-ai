@@ -304,8 +304,12 @@ def send_push_to_user(user_id: str, request: Request, title: str, body: str, url
 def google_app_login(request: Request):
     """Start Google sign-in through Supabase without changing Google service connections."""
     supabase_url = os.getenv("SUPABASE_URL", "").rstrip("/")
-    if not supabase_url or not os.getenv("SUPABASE_KEY"):
-        raise HTTPException(status_code=500, detail="Supabase credentials are missing.")
+    publishable_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip()
+    if not supabase_url or not publishable_key or not os.getenv("SUPABASE_KEY"):
+        raise HTTPException(
+            status_code=500,
+            detail="Supabase URL, publishable key, or server key is missing."
+        )
 
     # PKCE binds the authorization callback to the browser that started sign-in.
     code_verifier = secrets.token_urlsafe(64)
@@ -318,7 +322,8 @@ def google_app_login(request: Request):
     params = urlencode({
         "provider": "google",
         "redirect_to": redirect_to,
-        "apikey": os.getenv("SUPABASE_KEY"),
+        # Only the publishable key may be exposed in the browser authorization URL.
+        "apikey": publishable_key,
         "code_challenge": code_challenge,
         "code_challenge_method": "s256"
     })
