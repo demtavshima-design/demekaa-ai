@@ -233,6 +233,27 @@ def get_push_public_key():
     return {"public_key": public_key}
 
 
+@app.get("/push/status")
+def get_push_subscription_status(current_user=Depends(get_current_user)):
+    """Report whether the signed-in account has any saved push subscriptions."""
+    try:
+        admin = get_supabase_admin()
+        result = (
+            admin.table("push_subscriptions")
+            .select("endpoint")
+            .eq("user_id", current_user.id)
+            .execute()
+        )
+        subscriptions = result.data or []
+        return {
+            "status": "subscribed" if subscriptions else "not_subscribed",
+            "subscription_count": len(subscriptions),
+        }
+    except Exception as error:
+        print(f"PUSH_STATUS_ERROR user_id={current_user.id} type={type(error).__name__} message={str(error)[:300]}")
+        raise HTTPException(status_code=500, detail="Could not check notification registration. Please refresh and try again.")
+
+
 @app.post("/push/subscribe")
 def save_push_subscription(
     data: PushSubscriptionRequest,
@@ -6711,17 +6732,59 @@ async function saveDAShPushSubscription(registration) {
     return saveData;
 }
 
-function refreshPushSettingsStatus(message) {
+async function refreshPushSettingsStatus(message) {
     const status = document.getElementById("settings-push-status");
     const enableButton = document.getElementById("settings-enable-push");
     if (!status) return;
-    if (message) status.textContent = message;
-    else if (!("Notification" in window)) status.textContent = "This browser does not support web notifications.";
-    else if (Notification.permission === "granted") status.textContent = "Notification permission is allowed. Checking this device's subscription...";
-    else if (Notification.permission === "denied") status.textContent = "Notifications are blocked for this site. Change the permission in Chrome site settings.";
-    else status.textContent = "Notifications have not been enabled on this device.";
-    if (enableButton) {
-        enableButton.textContent = ("Notification" in window && Notification.permission === "granted") ? "Register this device for notifications" : "Enable phone notifications";
+
+    if (message) {
+        status.textContent = message;
+        if (enableButton) enableButton.textContent = "Enable phone notifications";
+        return;
+    }
+
+    if (!("Notification" in window) || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+        status.textContent = "This browser does not support web push notifications.";
+        if (enableButton) enableButton.textContent = "Notifications not supported";
+        return;
+    }
+
+    if (Notification.permission === "denied") {
+        status.textContent = "Notifications are blocked for this site. Change the permission in Chrome site settings.";
+        if (enableButton) enableButton.textContent = "Allow notifications in Chrome settings";
+        return;
+    }
+
+    if (Notification.permission !== "granted") {
+        status.textContent = "Notifications have not been enabled on this device.";
+        if (enableButton) enableButton.textContent = "Enable phone notifications";
+        return;
+    }
+
+    status.textContent = "Checking this device's notification registration...";
+    if (enableButton) enableButton.disabled = true;
+    try {
+        const registration = await navigator.serviceWorker.getRegistration("/");
+        const browserSubscription = registration ? await registration.pushManager.getSubscription() : null;
+        const response = await fetchDAShEndpoint("/push/status", {
+            credentials: "same-origin", cache: "no-store"
+        }, "Checking notification registration");
+        let data = {};
+        try { data = await response.json(); } catch (_) {}
+        if (!response.ok) throw new Error(data.detail || "Could not verify notification registration.");
+
+        const registered = Boolean(browserSubscription) && data.status === "subscribed";
+        status.textContent = registered
+            ? "Phone notifications are enabled and this device is registered."
+            : "Notification permission is allowed, but this device is not fully registered. Select Enable phone notifications to finish setup.";
+        if (enableButton) enableButton.textContent = registered
+            ? "Refresh device registration"
+            : "Finish enabling phone notifications";
+    } catch (error) {
+        status.textContent = "Could not verify notification registration: " + error.message;
+        if (enableButton) enableButton.textContent = "Check / enable phone notifications";
+    } finally {
+        if (enableButton) enableButton.disabled = false;
     }
 }
 
@@ -6775,7 +6838,7 @@ async function enableDAShPushNotifications(buttonOverride) {
 
         const success = "Phone notifications are enabled on this device.";
         setPushNotice(success + " D-Assist will alert you when a meeting needs your approval.", false);
-        refreshPushSettingsStatus(success);
+        await refreshPushSettingsStatus(success);
     } catch (error) {
         console.error("D-Assist push setup failed:", error);
         const message = "Notification setup stopped: " + error.message;
