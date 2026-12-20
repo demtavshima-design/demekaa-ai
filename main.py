@@ -1004,7 +1004,33 @@ def read_ai_api_request(path, user_id, params=None):
             error_body = exc.read().decode("utf-8", errors="replace")[:800]
         except Exception:
             error_body = "<response body unavailable>"
+
         print(f"READ_AI_API_HTTP_ERROR status={exc.code} path={path} body={error_body}")
+
+        # Read AI can list meetings while denying individual reports when the
+        # account's free report quota has been exhausted. Preserve that reason.
+        error_data = {}
+        try:
+            error_data = json.loads(error_body)
+        except (TypeError, ValueError):
+            pass
+
+        error_reason = str(error_data.get("error_reason") or "")
+        error_type = str(error_data.get("type") or "")
+        if exc.code == 403 and (
+            error_reason == "out_of_quota"
+            or error_type == "MeetingException.out_of_quota"
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "READ_AI_QUOTA: Your Read AI free report quota has been reached. "
+                    "Your quota resets on 25 December 2026 at 4:35 PM "
+                    "(Nigeria time). Your meetings will remain visible; try this "
+                    "report again after the reset."
+                )
+            )
+
         raise HTTPException(
             status_code=502,
             detail=f"Read AI rejected the meetings request (HTTP {exc.code}). Check Render logs for details."
@@ -6031,7 +6057,37 @@ async function analyzeMeeting() {
 async function readAIResponseError(response, fallback) {
     let data = {};
     try { data = await response.json(); } catch (_) {}
-    return new Error(data.detail || data.message || fallback + " (HTTP " + response.status + ").");
+    const message = data.detail || data.message || fallback + " (HTTP " + response.status + ").";
+    const error = new Error(message);
+    error.readAIQuota = typeof message === "string" && message.startsWith("READ_AI_QUOTA:");
+    error.displayMessage = error.readAIQuota
+        ? message.replace(/^READ_AI_QUOTA:\s*/, "")
+        : message;
+    return error;
+}
+
+// Keep quota-blocked meeting IDs in this browser session so the app does not
+// repeatedly call Read AI for reports that cannot be opened before the reset.
+const READ_AI_QUOTA_RESET_AT = Date.parse("2026-12-25T16:35:00+01:00");
+const READ_AI_QUOTA_STORAGE_KEY = "dassist_read_ai_quota_blocked_meetings";
+
+function getReadAIQuotaBlockedMeetings() {
+    if (Date.now() >= READ_AI_QUOTA_RESET_AT) {
+        sessionStorage.removeItem(READ_AI_QUOTA_STORAGE_KEY);
+        return [];
+    }
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(READ_AI_QUOTA_STORAGE_KEY) || "[]");
+        return Array.isArray(saved) ? saved : [];
+    } catch (_) {
+        return [];
+    }
+}
+
+function markReadAIQuotaBlocked(meetingId) {
+    const blocked = getReadAIQuotaBlockedMeetings();
+    if (!blocked.includes(meetingId)) blocked.push(meetingId);
+    sessionStorage.setItem(READ_AI_QUOTA_STORAGE_KEY, JSON.stringify(blocked));
 }
 
 async function connectReadAI() {
@@ -6119,7 +6175,13 @@ async function loadReadAIMeetings() {
             const button = document.createElement("button");
             button.type = "button";
             button.textContent = "Import & Analyse";
-            button.onclick = () => importReadAIMeeting(meeting.id);
+            const quotaBlocked = getReadAIQuotaBlockedMeetings().includes(meeting.id);
+            if (quotaBlocked) {
+                button.disabled = true;
+                button.textContent = "Unavailable until quota resets";
+                button.title = "Read AI free report quota resets on 25 December 2026 at 4:35 PM (Nigeria time).";
+            }
+            button.onclick = () => importReadAIMeeting(meeting.id, button);
 
             card.appendChild(title);
             card.appendChild(details);
@@ -6134,9 +6196,22 @@ async function loadReadAIMeetings() {
 }
 
 
-async function importReadAIMeeting(meetingId) {
+async function importReadAIMeeting(meetingId, button) {
     const status = document.getElementById("read-ai-status");
 
+    if (getReadAIQuotaBlockedMeetings().includes(meetingId)) {
+        if (button) {
+            button.disabled = true;
+            button.textContent = "Unavailable until quota resets";
+        }
+        status.textContent = "This report is unavailable until your Read AI free quota resets on 25 December 2026 at 4:35 PM (Nigeria time).";
+        return;
+    }
+
+    if (button) {
+        button.disabled = true;
+        button.textContent = "Importing...";
+    }
     status.textContent = "Importing meeting transcript...";
 
     try {
@@ -6175,7 +6250,21 @@ async function importReadAIMeeting(meetingId) {
         status.textContent = "Read AI meeting analysis completed.";
 
     } catch (error) {
-        status.textContent = "Import error: " + error.message;
+        if (error.readAIQuota) {
+            markReadAIQuotaBlocked(meetingId);
+            if (button) {
+                button.disabled = true;
+                button.textContent = "Unavailable until quota resets";
+                button.title = "Read AI free report quota resets on 25 December 2026 at 4:35 PM (Nigeria time).";
+            }
+            status.textContent = error.displayMessage;
+        } else {
+            status.textContent = "Import error: " + error.message;
+            if (button) {
+                button.disabled = false;
+                button.textContent = "Import & Analyse";
+            }
+        }
     }
 }
 
